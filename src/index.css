@@ -1,0 +1,101 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-chrome-950: #15171a;
+  --color-chrome-900: #1d2024;
+  --color-chrome-850: #23262b;
+  --color-chrome-800: #2a2d33;
+  --color-chrome-750: #32363d;
+  --color-chrome-700: #3b4048;
+  --color-chrome-600: #4c525c;
+  --color-chrome-400: #8c939e;
+  --color-chrome-300: #b4bac4;
+  --color-chrome-100: #e7e9ed;
+
+  --color-blob-400: #f28a46;
+  --color-blob-500: #e26d28;
+  --color-blob-600: #c55315;
+  --color-blob-700: #993c0b;
+
+  --color-formant-400: #3b9ea8;
+  --color-playhead: #c7381a;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: #1d2024;
+    color: #e7e9ed;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+/* Precision matte studio range sliders */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 2px;
+  background: #17191d;
+  outline: none;
+  border: 1px solid #353941;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: #d5d9e0;
+  border: 1px solid #121417;
+  cursor: ew-resize;
+  transition: background-color 120ms ease;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+  background: #f28a46;
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: #d5d9e0;
+  border: 1px solid #121417;
+  cursor: ew-resize;
+}
+
+/* Subtle dark scrollbars for inspector panels */
+.studio-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.studio-scroll::-webkit-scrollbar-track {
+  background: #1d2024;
+}
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: #3b4048;
+  border-radius: 3px;
+}
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: #525863;
+}

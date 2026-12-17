@@ -1,0 +1,42 @@
+name: Build Windows VST3/ARA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        run: |
+          npm install
+          npm run build
+
+      - name: Pack webui.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path plugin-vst3-ara/Resources | Out-Null
+          Push-Location dist
+          cmake -E tar cf ../plugin-vst3-ara/Resources/webui.zip --format=zip .
+          Pop-Location
+
+      - name: Configure CMake (JUCE 8 + ARA2)
+        run: cmake -S plugin-vst3-ara -B plugin-vst3-ara/build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build VST3 and Standalone
+        run: cmake --build plugin-vst3-ara/build --config Release --target Melodyne5Editor_VST3 Melodyne5Editor_Standalone --parallel
+
+      - name: Upload Windows VST3 & Standalone artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Melodyne5Editor-Windows-VST3-ARA
+          path: |
+            plugin-vst3-ara/build/Melodyne5Editor_artefacts/Release/VST3/
+            plugin-vst3-ara/build/Melodyne5Editor_artefacts/Release/Standalone/
