@@ -2,7 +2,10 @@
 
 #include <JuceHeader.h>
 #include <atomic>
+#include <map>
 #include <memory>
+#include <string>
+#include <type_traits>
 
 /**
  * Immutable stereo audio buffer rendered from the Melodyne DNA editor UI.

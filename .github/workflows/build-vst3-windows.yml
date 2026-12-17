@@ -15,9 +15,12 @@ jobs:
           node-version: "22"
 
       - name: Build frontend
+        shell: pwsh
         run: |
-          npm install
+          npm install --legacy-peer-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Pack webui.zip
         shell: pwsh
@@ -25,10 +28,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path plugin-vst3-ara/Resources | Out-Null
           Push-Location dist
           cmake -E tar cf ../plugin-vst3-ara/Resources/webui.zip --format=zip .
+          $code = $LASTEXITCODE
           Pop-Location
+          if ($code -ne 0) { exit $code }
 
       - name: Configure CMake (JUCE 8 + ARA2)
-        run: cmake -S plugin-vst3-ara -B plugin-vst3-ara/build -G "Visual Studio 17 2022" -A x64
+        run: cmake -S plugin-vst3-ara -B plugin-vst3-ara/build -A x64
 
       - name: Build VST3 and Standalone
         run: cmake --build plugin-vst3-ara/build --config Release --target Melodyne5Editor_VST3 Melodyne5Editor_Standalone --parallel

@@ -33,7 +33,7 @@ if exist "..\package.json" (
     )
     echo [1/4] Building React UI frontend...
     pushd ..
-    if not exist "node_modules" call npm install
+    if not exist "node_modules" call npm install --legacy-peer-deps
     call npm run build
     if errorlevel 1 (
         popd
@@ -62,7 +62,7 @@ if exist "..\package.json" (
 )
 
 echo [3/4] Configuring CMake ^(downloads JUCE 8, ARA2 SDK, WebView2^)...
-cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake -B build -A x64
 if errorlevel 1 (
     echo [ERROR] CMake configure failed. Ensure Visual Studio 2022 with "Desktop development with C++" is installed.
     pause
