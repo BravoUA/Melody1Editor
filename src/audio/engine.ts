@@ -161,7 +161,7 @@ function scheduleNoteOnContext(
 
   // Formant / brightness filter stage
   let tailNode: AudioNode = voiceGain;
-  if (effectiveNote.timbre === 'vocal' || effectiveNote.timbre === 'choir') {
+  if (effectiveNote.timbre === 'vocal' || effectiveNote.timbre === 'choir' || effectiveNote.timbre === 'analyzed') {
     const [f1, f2] = VOWEL_FORMANTS[effectiveNote.vowel ?? 'a'];
     const p1 = ctx.createBiquadFilter();
     p1.type = 'peaking';

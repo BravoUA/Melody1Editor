@@ -605,7 +605,7 @@ export async function analyzeAudioBuffer(
         energy: clamp(Math.pow(conf, 0.65), 0.14, 1),
         harmonics: avgH.map((v) => v / hMax),
         harmonicEq: defaultHarmonicEq(),
-        timbre: 'analyzed',
+        timbre: algorithm === 'polyphonic-sustain' ? 'choir' : 'piano',
         voiceIndex: 1,
         linkedPrevId: null,
         separationStyle: 'hard',

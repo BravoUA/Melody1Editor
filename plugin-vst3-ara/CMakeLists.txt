@@ -7,8 +7,26 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 include(FetchContent)
 
-# 1. On Windows, download Microsoft.Web.WebView2 NuGet package directly (no nuget.exe needed)
-#    Must run before FetchContent_MakeAvailable(JUCE ...) so JUCE sees JUCE_WEBVIEW2_PACKAGE_LOCATION.
+# 1. Fetch JUCE 8
+FetchContent_Declare(
+    JUCE
+    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+    GIT_TAG        8.0.12
+    GIT_SHALLOW    TRUE
+)
+
+# 2. Fetch Celemony official ARA2 SDK (with required submodules)
+FetchContent_Declare(
+    ARA_SDK
+    GIT_REPOSITORY https://github.com/Celemony/ARA_SDK.git
+    GIT_TAG        releases/2.2.0
+    GIT_SHALLOW    TRUE
+    GIT_SUBMODULES_RECURSE TRUE
+)
+
+FetchContent_MakeAvailable(JUCE ARA_SDK)
+
+# 3. On Windows, download Microsoft.Web.WebView2 NuGet package directly (no nuget.exe needed)
 if(MSVC)
     set(WEBVIEW2_VERSION "1.0.2903.40")
     set(WEBVIEW2_ROOT "${CMAKE_BINARY_DIR}/_deps/webview2")
@@ -31,28 +49,8 @@ if(MSVC)
         file(ARCHIVE_EXTRACT INPUT "${WEBVIEW2_NUPKG}" DESTINATION "${WEBVIEW2_PKG_DIR}")
     endif()
 
-    # Point to the parent directory containing Microsoft.Web.WebView2.<version>
-    set(JUCE_WEBVIEW2_PACKAGE_LOCATION "${WEBVIEW2_ROOT}" CACHE PATH "WebView2 NuGet packages root directory" FORCE)
+    set(JUCE_WEBVIEW2_PACKAGE_LOCATION "${WEBVIEW2_PKG_DIR}/build/native" CACHE PATH "WebView2 NuGet directory" FORCE)
 endif()
-
-# 2. Fetch JUCE 8
-FetchContent_Declare(
-    JUCE
-    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-    GIT_TAG        8.0.12
-    GIT_SHALLOW    TRUE
-)
-
-# 3. Fetch Celemony official ARA2 SDK (with required submodules)
-FetchContent_Declare(
-    ARA_SDK
-    GIT_REPOSITORY https://github.com/Celemony/ARA_SDK.git
-    GIT_TAG        releases/2.2.0
-    GIT_SHALLOW    TRUE
-    GIT_SUBMODULES_RECURSE TRUE
-)
-
-FetchContent_MakeAvailable(JUCE ARA_SDK)
 
 # 4. Register ARA SDK with JUCE
 juce_set_ara_sdk_path("${ara_sdk_SOURCE_DIR}")

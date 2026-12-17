@@ -14,21 +14,22 @@ MelodyneARADocumentController* MelodyneARAPlaybackRenderer::getMelodyneControlle
 void MelodyneARAPlaybackRenderer::prepareToPlay (double sampleRate,
                                                  int maximumSamplesPerBlock,
                                                  int numChannels,
-                                                 juce::AudioProcessor::ProcessingPrecision,
-                                                 AlwaysNonRealtime)
+                                                 juce::AudioProcessor::Realtime)
 {
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
     maxBlockSize = juce::jmax (64, maximumSamplesPerBlock);
     tempReadBuffer.setSize (juce::jmax (1, numChannels), maxBlockSize, false, true, true);
 
-    sourceReaders.clear();
-    for (const auto* region : getPlaybackRegions())
+    if (sourceReaders.empty())
     {
-        if (auto* source = region->getAudioModification()->getAudioSource())
+        for (const auto* region : getPlaybackRegions())
         {
-            if (source->isSampleAccessEnabled() && sourceReaders.find (source) == sourceReaders.end())
+            if (auto* source = region->getAudioModification()->getAudioSource())
             {
-                sourceReaders.emplace (source, std::make_unique<juce::ARAAudioSourceReader> (source));
+                if (source->isSampleAccessEnabled() && sourceReaders.find (source) == sourceReaders.end())
+                {
+                    sourceReaders.emplace (source, std::make_unique<juce::ARAAudioSourceReader> (source));
+                }
             }
         }
     }
@@ -199,15 +200,11 @@ bool MelodyneARADocumentController::doStoreObjectsToStream (juce::ARAOutputStrea
 }
 
 bool MelodyneARADocumentController::readPrimarySourceAsWavBase64 (juce::String& outName,
-                                                                  double& outSampleRate,
-                                                                  double& outDurationSec,
-                                                                  juce::String& outWavBase64)
+                                                                   double& outSampleRate,
+                                                                   double& outDurationSec,
+                                                                   juce::String& outWavBase64)
 {
-    auto* doc = getDocument();
-    if (doc == nullptr)
-        return false;
-
-    const auto& sources = doc->getAudioSources();
+    const auto& sources = getDocument()->getAudioSources();
     for (auto* source : sources)
     {
         if (source == nullptr || ! source->isSampleAccessEnabled())
@@ -261,7 +258,6 @@ bool MelodyneARADocumentController::readPrimarySourceAsWavBase64 (juce::String& 
             else
                 return {};
         };
-
         const auto parsedName = extractName (source->getName());
         outName = parsedName.isNotEmpty() ? parsedName : "REAPER ARA Clip";
         outSampleRate = sr;
