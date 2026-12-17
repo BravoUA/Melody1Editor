@@ -14,8 +14,10 @@ MelodyneARADocumentController* MelodyneARAPlaybackRenderer::getMelodyneControlle
 void MelodyneARAPlaybackRenderer::prepareToPlay (double sampleRate,
                                                  int maximumSamplesPerBlock,
                                                  int numChannels,
-                                                 juce::AudioProcessor::Realtime)
+                                                 juce::AudioProcessor::ProcessingPrecision precision,
+                                                 juce::ARARenderer::AlwaysNonRealtime alwaysNonRealtime)
 {
+    juce::ignoreUnused (precision, alwaysNonRealtime);
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
     maxBlockSize = juce::jmax (64, maximumSamplesPerBlock);
     tempReadBuffer.setSize (juce::jmax (1, numChannels), maxBlockSize, false, true, true);

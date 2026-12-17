@@ -39,7 +39,6 @@ if(MSVC)
         file(DOWNLOAD
             "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/${WEBVIEW2_VERSION}"
             "${WEBVIEW2_NUPKG}"
-            SHOW_PROGRESS
             STATUS DOWNLOAD_STATUS
         )
         list(GET DOWNLOAD_STATUS 0 DOWNLOAD_CODE)
@@ -49,7 +48,24 @@ if(MSVC)
         file(ARCHIVE_EXTRACT INPUT "${WEBVIEW2_NUPKG}" DESTINATION "${WEBVIEW2_PKG_DIR}")
     endif()
 
-    set(JUCE_WEBVIEW2_PACKAGE_LOCATION "${WEBVIEW2_PKG_DIR}/build/native" CACHE PATH "WebView2 NuGet directory" FORCE)
+    if(CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64")
+        set(WEBVIEW2_ARCH "arm64")
+    elseif(CMAKE_VS_PLATFORM_NAME STREQUAL "Win32")
+        set(WEBVIEW2_ARCH "x86")
+    else()
+        set(WEBVIEW2_ARCH "x64")
+    endif()
+
+    set(WEBVIEW2_INCLUDE_DIR "${WEBVIEW2_PKG_DIR}/build/native/include")
+    set(WEBVIEW2_STATIC_LIB "${WEBVIEW2_PKG_DIR}/build/native/${WEBVIEW2_ARCH}/WebView2LoaderStatic.lib")
+    if(NOT EXISTS "${WEBVIEW2_INCLUDE_DIR}/WebView2.h")
+        message(FATAL_ERROR "WebView2.h was not found at ${WEBVIEW2_INCLUDE_DIR}/WebView2.h")
+    endif()
+    if(NOT EXISTS "${WEBVIEW2_STATIC_LIB}")
+        message(FATAL_ERROR "WebView2LoaderStatic.lib was not found at ${WEBVIEW2_STATIC_LIB}")
+    endif()
+
+    set(JUCE_WEBVIEW2_PACKAGE_LOCATION "${WEBVIEW2_ROOT}" CACHE PATH "WebView2 NuGet directory" FORCE)
 endif()
 
 # 4. Register ARA SDK with JUCE
@@ -89,7 +105,6 @@ juce_add_plugin(Melodyne5Editor
     PLUGIN_MANUFACTURER_CODE    MldS
     PLUGIN_CODE                 Mld5
     IS_ARA_EFFECT               TRUE
-    NEEDS_WEBVIEW2              TRUE
     FORMATS                     ${PLUGIN_FORMATS}
     PRODUCT_NAME                "Melodyne 5 Editor"
     VST3_CATEGORIES             "Fx" "Pitch Shift" "Restoration"
@@ -113,7 +128,6 @@ target_compile_definitions(Melodyne5Editor
         JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
-        JUCE_DISPLAY_SPLASH_SCREEN=0
         JUCE_REPORT_APP_USAGE=0
 )
 
@@ -129,3 +143,8 @@ target_link_libraries(Melodyne5Editor
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
+
+if(MSVC)
+    target_include_directories(Melodyne5Editor SYSTEM PUBLIC "${WEBVIEW2_INCLUDE_DIR}")
+    target_link_libraries(Melodyne5Editor PUBLIC "${WEBVIEW2_STATIC_LIB}" version shlwapi)
+endif()

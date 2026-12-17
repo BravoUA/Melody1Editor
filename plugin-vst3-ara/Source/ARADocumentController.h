@@ -1,7 +1,6 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include <juce_audio_processors/juce_audio_processors.h>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -33,7 +32,8 @@ public:
     void prepareToPlay (double sampleRate,
                         int maximumSamplesPerBlock,
                         int numChannels,
-                        juce::AudioProcessor::Realtime realtime) override;
+                        juce::AudioProcessor::ProcessingPrecision precision,
+                        juce::ARARenderer::AlwaysNonRealtime alwaysNonRealtime) override;
 
     void releaseResources() override;
 
