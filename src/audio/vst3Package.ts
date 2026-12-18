@@ -8,10 +8,11 @@ import edSource from '../../plugin-vst3-ara/Source/PluginEditor.cpp?raw';
 import buildBat from '../../plugin-vst3-ara/build-windows.bat?raw';
 import readmeUk from '../../plugin-vst3-ara/README_UK.md?raw';
 import ghWorkflow from '../../.github/workflows/build-vst3-windows.yml?raw';
+import iosWorkflow from '../../.github/workflows/build-ios.yml?raw';
 import { buildZipBlob } from './zipBuilder';
 
 /**
- * Packages the real JUCE 8 + ARA2 + WebView2 C++ plugin project from the repo
+ * Packages the real JUCE 8 + ARA2 + WebView2/WKWebView C++ plugin project from the repo
  * into a downloadable ZIP archive.
  */
 export function buildVst3AraSourceZip(): Blob {
@@ -26,5 +27,6 @@ export function buildVst3AraSourceZip(): Blob {
     { path: 'plugin-vst3-ara/build-windows.bat', content: buildBat },
     { path: 'plugin-vst3-ara/README_UK.md', content: readmeUk },
     { path: '.github/workflows/build-vst3-windows.yml', content: ghWorkflow },
+    { path: '.github/workflows/build-ios.yml', content: iosWorkflow },
   ]);
 }

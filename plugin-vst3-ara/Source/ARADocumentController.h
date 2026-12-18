@@ -30,11 +30,13 @@ struct AraSourceInfo
     double durationSec = 0.0;
 };
 
+#if JucePlugin_Enable_ARA
+
 class MelodyneARADocumentController;
 
 /**
  * Plays back ARA2 playback regions in REAPER.
- * Outputs the edited buffer when the user has committed edits (unless bypassed),
+ * Outputs the edited buffer belonging to THIS track/renderer (unless bypassed),
  * otherwise streams the original host audio transparently via ARAAudioSourceReader.
  */
 class MelodyneARAPlaybackRenderer : public juce::ARAPlaybackRenderer
@@ -64,10 +66,9 @@ private:
 };
 
 /**
- * Owns the shared ARA2 document state for a DAW project:
- * - caches edited PCM audio returned by the WebView editor
- * - persists/restores the Melodyne project JSON inside the DAW's archive
- * - exposes live source inspection and raw WAV rendering (up to 600s) for the UI
+ * Owns the shared ARA2 document state for a DAW project, while isolating
+ * edited PCM audio and bypass state per playback renderer (per track/instance)
+ * so multiple tracks never overwrite each other.
  */
 class MelodyneARADocumentController : public juce::ARADocumentControllerSpecialisation
 {
@@ -76,13 +77,17 @@ public:
 
     using juce::ARADocumentControllerSpecialisation::ARADocumentControllerSpecialisation;
 
-    void setEditedAudio (std::shared_ptr<const RenderedEditBuffer> nextBuffer,
+    void setEditedAudio (const void* trackKey,
+                         std::shared_ptr<const RenderedEditBuffer> nextBuffer,
                          const juce::String& projectJson);
 
-    std::shared_ptr<const RenderedEditBuffer> getEditedAudio() const noexcept;
+    void clearEditedAudio (const void* trackKey);
 
-    void setBypass (bool shouldBypass) noexcept { bypassed.store (shouldBypass, std::memory_order_relaxed); }
-    bool isBypassed() const noexcept { return bypassed.load (std::memory_order_relaxed); }
+    std::shared_ptr<const RenderedEditBuffer> getEditedAudio (const void* trackKey) const noexcept;
+    bool hasEditedAudio (const void* trackKey) const noexcept;
+
+    void setBypass (const void* trackKey, bool shouldBypass);
+    bool isBypassed (const void* trackKey) const noexcept;
 
     juce::String getSavedProjectJson() const;
 
@@ -119,13 +124,29 @@ protected:
                                  const juce::ARAStoreObjectsFilter* filter) override;
 
 private:
+    struct TrackEditEntry
+    {
+        const void* key = nullptr;
+        std::shared_ptr<const RenderedEditBuffer> buffer;
+        bool bypassed = false;
+    };
+
     mutable juce::SpinLock stateLock;
-    std::shared_ptr<const RenderedEditBuffer> editedBuffer;
+    std::vector<TrackEditEntry> trackEdits;
     juce::String savedProjectJson;
-    std::atomic<bool> bypassed { false };
     std::atomic<uint64_t> sourceRevision { 0 };
 
-    // Cached message-thread metadata so frequent polling avoids reopening ARAAudioSourceReader
-    uint64_t cachedInspectKey = 0;
-    AraSourceInfo cachedInspectInfo;
+    // Per-renderer cached metadata so frequent polling avoids reopening ARAAudioSourceReader
+    struct InspectCacheEntry
+    {
+        uint64_t key = 0;
+        AraSourceInfo info;
+    };
+    std::map<const void*, InspectCacheEntry> inspectCache;
 };
+
+#else
+
+class MelodyneARADocumentController {};
+
+#endif

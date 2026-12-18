@@ -3,7 +3,25 @@ project(Melodyne5Editor VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+elseif(APPLE)
+    enable_language(OBJC OBJCXX)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(MELODYNE_IS_IOS TRUE)
+    set(PLUGIN_FORMATS AUv3 Standalone)
+    set(ENABLE_ARA FALSE)
+elseif(APPLE)
+    set(MELODYNE_IS_IOS FALSE)
+    set(PLUGIN_FORMATS VST3 AU Standalone)
+    set(ENABLE_ARA TRUE)
+else()
+    set(MELODYNE_IS_IOS FALSE)
+    set(PLUGIN_FORMATS VST3 Standalone)
+    set(ENABLE_ARA TRUE)
+endif()
 
 include(FetchContent)
 
@@ -15,16 +33,20 @@ FetchContent_Declare(
     GIT_SHALLOW    TRUE
 )
 
-# 2. Fetch Celemony official ARA2 SDK (with required submodules)
-FetchContent_Declare(
-    ARA_SDK
-    GIT_REPOSITORY https://github.com/Celemony/ARA_SDK.git
-    GIT_TAG        releases/2.2.0
-    GIT_SHALLOW    TRUE
-    GIT_SUBMODULES_RECURSE TRUE
-)
-
-FetchContent_MakeAvailable(JUCE ARA_SDK)
+# 2. Fetch Celemony official ARA2 SDK (desktop VST3/AU only; not supported on iOS AUv3)
+if(ENABLE_ARA)
+    FetchContent_Declare(
+        ARA_SDK
+        GIT_REPOSITORY https://github.com/Celemony/ARA_SDK.git
+        GIT_TAG        releases/2.2.0
+        GIT_SHALLOW    TRUE
+        GIT_SUBMODULES_RECURSE TRUE
+    )
+    FetchContent_MakeAvailable(JUCE ARA_SDK)
+    juce_set_ara_sdk_path("${ara_sdk_SOURCE_DIR}")
+else()
+    FetchContent_MakeAvailable(JUCE)
+endif()
 
 # 3. On Windows, download Microsoft.Web.WebView2 NuGet package directly (no nuget.exe needed)
 if(MSVC)
@@ -68,10 +90,7 @@ if(MSVC)
     set(JUCE_WEBVIEW2_PACKAGE_LOCATION "${WEBVIEW2_ROOT}" CACHE PATH "WebView2 NuGet directory" FORCE)
 endif()
 
-# 4. Register ARA SDK with JUCE
-juce_set_ara_sdk_path("${ara_sdk_SOURCE_DIR}")
-
-# 5. Locate pre-packaged React UI bundle (created by build-windows.bat from ../dist)
+# 4. Locate pre-packaged React UI bundle (created from ../dist)
 set(WEBUI_ZIP "${CMAKE_CURRENT_SOURCE_DIR}/Resources/webui.zip")
 if(NOT EXISTS "${WEBUI_ZIP}")
     message(FATAL_ERROR
@@ -86,13 +105,9 @@ juce_add_binary_data(MelodyneWebUIData
     SOURCES
         "${WEBUI_ZIP}"
 )
+set_target_properties(MelodyneWebUIData PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
-# 6. Define VST3 (with ARA2) + Standalone (and AU on macOS)
-set(PLUGIN_FORMATS VST3 Standalone)
-if(APPLE)
-    list(APPEND PLUGIN_FORMATS AU)
-endif()
-
+# 5. Define plugin formats (VST3/ARA2 on Windows/macOS, AUv3 + Standalone on iOS)
 juce_add_plugin(Melodyne5Editor
     COMPANY_NAME                "Melodyne Studio"
     BUNDLE_ID                   "com.melodynedsplab.melodyne5editor"
@@ -104,7 +119,12 @@ juce_add_plugin(Melodyne5Editor
     COPY_PLUGIN_AFTER_BUILD     FALSE
     PLUGIN_MANUFACTURER_CODE    MldS
     PLUGIN_CODE                 Mld5
-    IS_ARA_EFFECT               TRUE
+    IS_ARA_EFFECT               ${ENABLE_ARA}
+    MICROPHONE_PERMISSION_ENABLED TRUE
+    MICROPHONE_PERMISSION_TEXT  "Melodyne 5 Editor needs microphone access to record audio."
+    BACKGROUND_AUDIO_ENABLED    TRUE
+    REQUIRES_FULL_SCREEN        FALSE
+    FILE_SHARING_ENABLED        TRUE
     FORMATS                     ${PLUGIN_FORMATS}
     PRODUCT_NAME                "Melodyne 5 Editor"
     VST3_CATEGORIES             "Fx" "Pitch Shift" "Restoration"
@@ -115,21 +135,30 @@ juce_generate_juce_header(Melodyne5Editor)
 target_sources(Melodyne5Editor
     PRIVATE
         Source/ARADocumentController.h
-        Source/ARADocumentController.cpp
         Source/PluginProcessor.h
         Source/PluginProcessor.cpp
         Source/PluginEditor.h
         Source/PluginEditor.cpp
 )
 
+if(ENABLE_ARA)
+    target_sources(Melodyne5Editor PRIVATE Source/ARADocumentController.cpp)
+endif()
+
 target_compile_definitions(Melodyne5Editor
     PUBLIC
         JUCE_WEB_BROWSER=1
-        JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_REPORT_APP_USAGE=0
 )
+
+if(MSVC)
+    target_compile_definitions(Melodyne5Editor
+        PUBLIC
+            JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
+    )
+endif()
 
 target_link_libraries(Melodyne5Editor
     PRIVATE
@@ -140,9 +169,12 @@ target_link_libraries(Melodyne5Editor
         juce::juce_gui_extra
     PUBLIC
         juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
+
+if(NOT MELODYNE_IS_IOS)
+    target_link_libraries(Melodyne5Editor PUBLIC juce::juce_recommended_lto_flags)
+endif()
 
 if(MSVC)
     target_include_directories(Melodyne5Editor SYSTEM PUBLIC "${WEBVIEW2_INCLUDE_DIR}")

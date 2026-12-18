@@ -1,11 +1,11 @@
 /**
  * Bi-directional bridge between the React Melodyne editor and the native
- * JUCE 8 WebView2 VST3/ARA2 plugin.
+ * JUCE 8 WebView2/WKWebView VST3/ARA2/AUv3 plugin.
  *
  * Uses path-encoded `withResourceProvider` endpoints for state polling,
- * commands, and raw binary WAV streaming (avoiding oversized base64 IPC
- * payloads and query-string stripping), plus chunked `postMessage` events
- * for returning rendered WAV + project JSON back to the DAW.
+ * commands, and raw binary WAV streaming, plus either fast chunked
+ * `postMessage` events or a guaranteed URL-safe base64 `fetch` upload
+ * fallback for returning rendered full/partial WAV + project JSON to the DAW.
  */
 
 export interface HostStateSnapshot {
@@ -20,13 +20,17 @@ export interface HostStateSnapshot {
   transferRevision: string;
   hasTransfer: boolean;
   hasSavedProject: boolean;
+  hasEditedAudio?: boolean;
   savedProjectJson?: string;
   playing: boolean;
   timeSec: number;
   bpm: number;
   activeOffsetSec: number;
   commitSeq: string;
+  commitPingSeq?: string;
   commitOk: boolean;
+  commitError?: string;
+  bypassed?: boolean;
 }
 
 export type HostCommand =
@@ -55,6 +59,13 @@ declare global {
         postMessage?: (message: string) => void;
       };
     };
+    webkit?: {
+      messageHandlers?: {
+        juce?: {
+          postMessage?: (message: string) => void;
+        };
+      };
+    };
   }
 }
 
@@ -75,7 +86,11 @@ export function isJuceHost(): boolean {
 
 export function hasPotentialWebViewHost(): boolean {
   if (typeof window === 'undefined') return false;
-  return isJuceHost() || typeof window.chrome?.webview?.postMessage === 'function';
+  return (
+    isJuceHost() ||
+    typeof window.chrome?.webview?.postMessage === 'function' ||
+    typeof window.webkit?.messageHandlers?.juce?.postMessage === 'function'
+  );
 }
 
 export function emitToJuce(eventId: string, payload: unknown): boolean {
@@ -90,6 +105,10 @@ export function emitToJuce(eventId: string, payload: unknown): boolean {
   }
   if (typeof window.chrome?.webview?.postMessage === 'function') {
     window.chrome.webview.postMessage(serialized);
+    return true;
+  }
+  if (typeof window.webkit?.messageHandlers?.juce?.postMessage === 'function') {
+    window.webkit.messageHandlers.juce.postMessage(serialized);
     return true;
   }
   return false;
@@ -153,29 +172,123 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+export function toBase64Url(bytes: Uint8Array): string {
+  return uint8ToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 function yieldTick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+let postMessageSupported: boolean | null = null;
+
+async function probePostMessage(before: HostStateSnapshot | null): Promise<boolean> {
+  if (postMessageSupported !== null) return postMessageSupported;
+  const beforePing = before?.commitPingSeq ?? '0';
+  if (!emitToJuce('commitPing', {})) {
+    postMessageSupported = false;
+    return false;
+  }
+  const deadline = Date.now() + 220;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 35));
+    const cur = await fetchHostState(false);
+    if (cur && (cur.commitPingSeq ?? '0') !== beforePing) {
+      postMessageSupported = true;
+      return true;
+    }
+  }
+  postMessageSupported = false;
+  return false;
+}
+
+async function fetchJsonOk(url: string): Promise<{ ok: boolean; err?: string }> {
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) return { ok: false, err: `http_${res.status}` };
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) return { ok: false, err: 'non_json' };
+  const data = (await res.json()) as { ok?: boolean; err?: string };
+  return { ok: Boolean(data.ok), err: data.err || undefined };
+}
+
+async function sendViaFetchFallback(
+  wavBytes: Uint8Array,
+  projectJson: string,
+  mode: 'full' | 'patch',
+  patchStartSec: number,
+  onProgress?: (progress: number) => void
+): Promise<{ ok: boolean; error?: string }> {
+  const offsetMs = Math.max(0, patchStartSec * 1000).toFixed(4);
+  const beginRes = await fetchJsonOk(`/__melodyne/up/begin/${mode}/${offsetMs}/${nextNonce()}`);
+  if (!beginRes.ok) {
+    return { ok: false, error: beginRes.err || 'begin_failed' };
+  }
+
+  onProgress?.(0.05);
+  // 6144 raw bytes (divisible by 3) -> 8192 URL-safe base64 chars, safe under WebView2/WKWebView URL limits
+  const RAW_CHUNK = 6144;
+  const totalWavChunks = Math.max(1, Math.ceil(wavBytes.length / RAW_CHUNK));
+
+  for (let i = 0, offset = 0; offset < wavBytes.length; i += 1, offset += RAW_CHUNK) {
+    const chunk = wavBytes.subarray(offset, Math.min(wavBytes.length, offset + RAW_CHUNK));
+    const r = await fetchJsonOk(`/__melodyne/up/wav/${toBase64Url(chunk)}/${nextNonce()}`);
+    if (!r.ok) {
+      return { ok: false, error: r.err || 'wav_chunk_failed' };
+    }
+    if ((i & 15) === 15) {
+      onProgress?.(0.05 + 0.77 * ((i + 1) / totalWavChunks));
+      await yieldTick();
+    }
+  }
+  onProgress?.(0.82);
+
+  if (projectJson.length > 0) {
+    const jsonBytes = new TextEncoder().encode(projectJson);
+    const totalJsonChunks = Math.max(1, Math.ceil(jsonBytes.length / RAW_CHUNK));
+    for (let i = 0, offset = 0; offset < jsonBytes.length; i += 1, offset += RAW_CHUNK) {
+      const chunk = jsonBytes.subarray(offset, Math.min(jsonBytes.length, offset + RAW_CHUNK));
+      const r = await fetchJsonOk(`/__melodyne/up/json/${toBase64Url(chunk)}/${nextNonce()}`);
+      if (!r.ok) {
+        return { ok: false, error: r.err || 'json_chunk_failed' };
+      }
+      if ((i & 15) === 15) {
+        onProgress?.(0.82 + 0.1 * ((i + 1) / totalJsonChunks));
+        await yieldTick();
+      }
+    }
+  }
+  onProgress?.(0.94);
+
+  const endRes = await fetchJsonOk(`/__melodyne/up/end/${nextNonce()}`);
+  onProgress?.(1);
+  return { ok: endRes.ok, error: endRes.err };
+}
+
 /**
- * Streams a rendered WAV Blob and Melodyne project JSON back to JUCE in
- * padding-free base64 chunks (240 KiB raw, divisible by 3) so 5–10 minute
- * stereo tracks transfer reliably without hitting WebView2 IPC limits.
+ * Streams a rendered WAV Blob (full track or partial range patch) and Melodyne project JSON
+ * back to JUCE using fast `postMessage` when verified or URL-safe base64 `fetch` fallback.
  */
 export async function sendJuceRenderedAudioChunked(
   wavBlob: Blob,
   projectJson: string,
-  onProgress?: (progress: number) => void
-): Promise<boolean> {
+  onProgress?: (progress: number) => void,
+  opts?: { mode?: 'full' | 'patch'; patchStartSec?: number }
+): Promise<{ ok: boolean; error?: string }> {
+  const mode: 'full' | 'patch' = opts?.mode === 'patch' ? 'patch' : 'full';
+  const patchStartSec = Math.max(0, opts?.patchStartSec ?? 0);
+
   const before = await fetchHostState(false);
   const startSeq = before?.commitSeq ?? '0';
+  const wavBytes = new Uint8Array(await wavBlob.arrayBuffer());
 
-  if (!emitToJuce('commitBegin', {})) {
-    return false;
+  const usePostMessage = await probePostMessage(before);
+  if (!usePostMessage) {
+    return await sendViaFetchFallback(wavBytes, projectJson, mode, patchStartSec, onProgress);
   }
 
+  emitToJuce('commitBegin', { mode, patchStartSec });
   onProgress?.(0.05);
-  const wavBytes = new Uint8Array(await wavBlob.arrayBuffer());
+
   const WAV_CHUNK = 240 * 1024; // multiple of 3 -> no '=' padding between chunks
   const totalWavChunks = Math.max(1, Math.ceil(wavBytes.length / WAV_CHUNK));
 
@@ -189,24 +302,26 @@ export async function sendJuceRenderedAudioChunked(
   }
   onProgress?.(0.82);
 
-  const JSON_CHUNK = 128 * 1024;
-  const totalJsonChunks = Math.max(1, Math.ceil(projectJson.length / JSON_CHUNK));
-  for (let i = 0, offset = 0; offset < projectJson.length; i += 1, offset += JSON_CHUNK) {
-    emitToJuce('commitChunk', { json: projectJson.slice(offset, offset + JSON_CHUNK) });
-    if ((i & 3) === 3) {
-      onProgress?.(0.82 + 0.08 * ((i + 1) / totalJsonChunks));
-      await yieldTick();
+  if (projectJson.length > 0) {
+    const JSON_CHUNK = 128 * 1024;
+    const totalJsonChunks = Math.max(1, Math.ceil(projectJson.length / JSON_CHUNK));
+    for (let i = 0, offset = 0; offset < projectJson.length; i += 1, offset += JSON_CHUNK) {
+      emitToJuce('commitChunk', { json: projectJson.slice(offset, offset + JSON_CHUNK) });
+      if ((i & 3) === 3) {
+        onProgress?.(0.82 + 0.08 * ((i + 1) / totalJsonChunks));
+        await yieldTick();
+      }
     }
   }
   onProgress?.(0.92);
 
-  // Listen for immediate commitAck if backend helper is present, while polling commitSeq as primary
-  let ackResolved: boolean | null = null;
+  let ackResult: { ok: boolean; error?: string } | null = null;
   let token: [string, number] | null = null;
   const backend = window.__JUCE__?.backend;
   if (backend?.addEventListener) {
     token = backend.addEventListener('commitAck', (p) => {
-      ackResolved = Boolean((p as { ok?: boolean })?.ok);
+      const obj = p as { ok?: boolean; err?: string } | undefined;
+      ackResult = { ok: Boolean(obj?.ok), error: obj?.err || undefined };
     });
   }
 
@@ -215,18 +330,18 @@ export async function sendJuceRenderedAudioChunked(
   try {
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
-      if (ackResolved !== null) {
+      if (ackResult !== null) {
         onProgress?.(1);
-        return ackResolved;
+        return ackResult;
       }
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 120));
       const cur = await fetchHostState(false);
       if (cur && cur.commitSeq !== startSeq) {
         onProgress?.(1);
-        return cur.commitOk;
+        return { ok: cur.commitOk, error: cur.commitError || undefined };
       }
     }
-    return false;
+    return { ok: false, error: 'timeout' };
   } finally {
     if (token && backend?.removeEventListener) {
       backend.removeEventListener(token);

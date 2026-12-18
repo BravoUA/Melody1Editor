@@ -1,12 +1,16 @@
 import type { AlgorithmType, NoteBlob, ProjectState } from '../types/melodyne';
 import {
+  buildPolyClusters,
   getNoteEditKey,
   isNoteEdited,
+  mergeIntervals,
+  type PolyClusterDef,
   type PolyClusterRender,
   renderPolyphonicCluster,
   renderRealNoteSlice,
   SPLICE_XFADE_SEC,
 } from './dspPitchShift';
+import { dspWorkerClient } from './dspWorkerClient';
 import { encodeAudioBufferToWav } from './exporters';
 import { dbToGain, midiToHz } from './musicTheory';
 import { clamp, evaluateNoteEnvelope, evaluateNotePitch, sampleArrayLinear } from './noteUtils';
@@ -61,24 +65,6 @@ interface ScheduledVoice {
 }
 
 /**
- * Merges sorted [start, end] intervals that touch or fall within `minGap`.
- */
-function mergeIntervals(raw: [number, number][], minGap: number): [number, number][] {
-  if (raw.length === 0) return [];
-  const sorted = [...raw].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const merged: [number, number][] = [[sorted[0][0], sorted[0][1]]];
-  for (let i = 1; i < sorted.length; i++) {
-    const last = merged[merged.length - 1];
-    if (sorted[i][0] <= last[1] + minGap) {
-      last[1] = Math.max(last[1], sorted[i][1]);
-    } else {
-      merged.push([sorted[i][0], sorted[i][1]]);
-    }
-  }
-  return merged;
-}
-
-/**
  * Schedules gain ducking on `param` so the raw original buffer is 1.0 outside `intervals`
  * and smoothly fades to 0.0 inside each [start, end] interval with `xfade` ramps outside.
  */
@@ -130,41 +116,6 @@ function scheduleOriginalDucking(
     }
     safeRamp(1, b + xfade);
   }
-}
-
-interface PolyClusterDef {
-  key: string;
-  startSec: number;
-  endSec: number;
-  notes: NoteBlob[];
-}
-
-function buildPolyClusters(
-  editedNotes: NoteBlob[],
-  globalHarmonicEq: number[],
-  algorithm: AlgorithmType,
-  referenceHz: number
-): PolyClusterDef[] {
-  if (editedNotes.length === 0) return [];
-  const sorted = [...editedNotes].sort((a, b) => a.origStartSec - b.origStartSec);
-  const clusters: { startSec: number; endSec: number; notes: NoteBlob[] }[] = [];
-
-  for (const n of sorted) {
-    const nStart = n.origStartSec;
-    const nEnd = n.origStartSec + n.origDurationSec;
-    const last = clusters[clusters.length - 1];
-    if (last && nStart <= last.endSec + 0.08) {
-      last.endSec = Math.max(last.endSec, nEnd);
-      last.notes.push(n);
-    } else {
-      clusters.push({ startSec: nStart, endSec: nEnd, notes: [n] });
-    }
-  }
-
-  return clusters.map((c) => ({
-    ...c,
-    key: c.notes.map((n) => getNoteEditKey(n, globalHarmonicEq, algorithm, referenceHz)).join('##'),
-  }));
 }
 
 /**
@@ -507,6 +458,7 @@ export class MelodyneAudioEngine {
     this.originalBuffer = buffer;
     this.sliceCache.clear();
     this.polyCache.clear();
+    dspWorkerClient.setSource(buffer);
   }
 
   public getOriginalBuffer(): AudioBuffer | null {
@@ -525,7 +477,13 @@ export class MelodyneAudioEngine {
     note: NoteBlob,
     project: ProjectState
   ): { buffer: AudioBuffer; startOffsetSec: number } {
-    const key = getNoteEditKey(note, project.globalHarmonicEq, project.algorithm, project.scale.referenceHz);
+    const key = getNoteEditKey(
+      note,
+      project.globalHarmonicEq,
+      project.algorithm,
+      project.scale.referenceHz,
+      project.instrumentProfile
+    );
     const cached = this.sliceCache.get(note.id);
     if (cached && cached.key === key && cached.buffer.sampleRate === this.originalBuffer!.sampleRate) {
       return cached;
@@ -535,7 +493,9 @@ export class MelodyneAudioEngine {
       this.originalBuffer!,
       note,
       project.algorithm,
-      project.scale.referenceHz
+      project.scale.referenceHz,
+      undefined,
+      project.instrumentProfile
     );
     if (this.sliceCache.size >= MAX_SLICE_CACHE) {
       const oldest = this.sliceCache.keys().next().value;
@@ -559,7 +519,8 @@ export class MelodyneAudioEngine {
       cluster.startSec,
       cluster.endSec,
       project.globalHarmonicEq,
-      project.scale.referenceHz
+      project.scale.referenceHz,
+      project.instrumentProfile
     );
     if (this.polyCache.size >= MAX_POLY_CACHE) {
       const oldest = this.polyCache.keys().next().value;
@@ -601,7 +562,13 @@ export class MelodyneAudioEngine {
       if (edited.length === 0) {
         origGain.gain.setValueAtTime(1.0, now);
       } else if (project.algorithm.startsWith('polyphonic')) {
-        const clusters = buildPolyClusters(edited, project.globalHarmonicEq, project.algorithm, project.scale.referenceHz);
+        const clusters = buildPolyClusters(
+          edited,
+          project.globalHarmonicEq,
+          project.algorithm,
+          project.scale.referenceHz,
+          project.instrumentProfile
+        );
         const duckWindows: [number, number][] = clusters.map((c) => [c.startSec, c.endSec]);
         scheduleOriginalDucking(origGain.gain, duckWindows, SPLICE_XFADE_SEC, now, this.playOffsetSec);
 
@@ -729,7 +696,12 @@ export class MelodyneAudioEngine {
    * Auditions a note: uses the real recorded audio slice (pitch-shifted to match edits)
    * whenever an audio file is loaded, otherwise plays the demo preview tone.
    */
-  public auditionNote(note: NoteBlob, referenceHz = 440, algorithm: AlgorithmType = 'melodic'): void {
+  public auditionNote(
+    note: NoteBlob,
+    referenceHz = 440,
+    algorithm: AlgorithmType = 'melodic',
+    instrumentProfile: ProjectState['instrumentProfile'] = 'auto'
+  ): void {
     if (!this.originalBuffer || note.isGhost || algorithm.startsWith('polyphonic')) {
       this.auditionPitch(note.origPitch + note.pitchShift, referenceHz, note.timbre === 'analyzed' ? 'piano' : note.timbre);
       return;
@@ -742,7 +714,15 @@ export class MelodyneAudioEngine {
     if (!this.realAudioBus) return;
 
     const previewDur = clamp(note.origDurationSec, 0.08, 0.28);
-    const slice = renderRealNoteSlice(ctx, this.originalBuffer, note, algorithm, referenceHz, previewDur);
+    const slice = renderRealNoteSlice(
+      ctx,
+      this.originalBuffer,
+      note,
+      algorithm,
+      referenceHz,
+      previewDur,
+      instrumentProfile
+    );
     const node = ctx.createBufferSource();
     node.buffer = slice.buffer;
     const g = ctx.createGain();
@@ -835,9 +815,29 @@ export class MelodyneAudioEngine {
     return await ctx.decodeAudioData(arr);
   }
 
+  public async renderRangeToWav(
+    project: ProjectState,
+    bitDepth: 16 | 24,
+    bypass: boolean,
+    rangeStartSec: number,
+    rangeEndSec: number
+  ): Promise<{ blob: Blob; startSec: number }> {
+    const orig = this.originalBuffer;
+    if (!orig) {
+      throw new Error('No source audio loaded for range render');
+    }
+    const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass, rangeStartSec, rangeEndSec);
+    return { blob: new Blob([res.wavBuffer], { type: 'audio/wav' }), startSec: res.startSec };
+  }
+
   public async renderToWav(project: ProjectState, bitDepth: 16 | 24, sampleRate: number, bypass: boolean): Promise<Blob> {
     if (this.originalBuffer) {
       const orig = this.originalBuffer;
+      const needsResample = sampleRate > 0 && Math.abs(sampleRate - orig.sampleRate) > 1;
+      if (!needsResample) {
+        const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass);
+        return new Blob([res.wavBuffer], { type: 'audio/wav' });
+      }
       const sr = orig.sampleRate;
       const numCh = Math.min(2, orig.numberOfChannels);
       const edited = bypass ? [] : project.notes.filter((n) => isNoteEdited(n, project.globalHarmonicEq));
@@ -895,7 +895,13 @@ export class MelodyneAudioEngine {
         };
 
         if (project.algorithm.startsWith('polyphonic')) {
-          const clusters = buildPolyClusters(edited, project.globalHarmonicEq, project.algorithm, project.scale.referenceHz);
+          const clusters = buildPolyClusters(
+            edited,
+            project.globalHarmonicEq,
+            project.algorithm,
+            project.scale.referenceHz,
+            project.instrumentProfile
+          );
           applyDuck(clusters.map((c) => [c.startSec, c.endSec]));
           for (const c of clusters) {
             const res = this.getOrRenderPolyCluster(ctx, c, project);

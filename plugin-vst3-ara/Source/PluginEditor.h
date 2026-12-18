@@ -3,9 +3,10 @@
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 
-class MelodyneAudioProcessorEditor : public juce::AudioProcessorEditor,
-                                     public juce::AudioProcessorEditorARAExtension,
-                                     private juce::Timer
+class MelodyneAudioProcessorEditor : public juce::AudioProcessorEditor
+#if JucePlugin_Enable_ARA
+    , public juce::AudioProcessorEditorARAExtension
+#endif
 {
 public:
     explicit MelodyneAudioProcessorEditor (MelodyneAudioProcessor& processor);
@@ -15,7 +16,6 @@ public:
     void paint (juce::Graphics& g) override;
 
 private:
-    void timerCallback() override;
     MelodyneARADocumentController* resolveARAController() const noexcept;
     std::optional<juce::WebBrowserComponent::Resource> provideResource (const juce::String& urlPath);
 

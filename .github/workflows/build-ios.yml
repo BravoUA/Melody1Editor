@@ -1,0 +1,69 @@
+name: Build iOS (AUv3 + Standalone)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+
+      - name: Pack webui.zip
+        run: |
+          mkdir -p plugin-vst3-ara/Resources
+          (cd dist && zip -r ../plugin-vst3-ara/Resources/webui.zip .)
+
+      - name: Configure CMake (iOS arm64, AUv3 + Standalone)
+        run: |
+          cmake -S plugin-vst3-ara -B plugin-vst3-ara/build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="" \
+            -DCMAKE_XCODE_ATTRIBUTE_DEVELOPMENT_TEAM=""
+
+      - name: Build unsigned iOS Standalone and AUv3
+        run: |
+          cmake --build plugin-vst3-ara/build-ios --config Release \
+            --target Melodyne5Editor_AUv3 Melodyne5Editor_Standalone \
+            -- -quiet CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p ios-out/Payload
+          APP_PATH="$(find plugin-vst3-ara/build-ios -maxdepth 6 -type d -name "Melodyne 5 Editor.app" | head -n 1)"
+          if [ -z "${APP_PATH}" ]; then
+            echo "Could not find built .app bundle"
+            find plugin-vst3-ara/build-ios -maxdepth 6 \( -name "*.app" -o -name "*.appex" \)
+            exit 1
+          fi
+          cp -R "${APP_PATH}" ios-out/Payload/
+          if [ ! -d "ios-out/Payload/Melodyne 5 Editor.app/PlugIns/Melodyne 5 Editor.appex" ]; then
+            APPEX_PATH="$(find plugin-vst3-ara/build-ios -maxdepth 6 -type d -name "Melodyne 5 Editor.appex" ! -path "*.app/*" | head -n 1 || true)"
+            if [ -n "${APPEX_PATH}" ]; then
+              mkdir -p "ios-out/Payload/Melodyne 5 Editor.app/PlugIns"
+              cp -R "${APPEX_PATH}" "ios-out/Payload/Melodyne 5 Editor.app/PlugIns/"
+            fi
+          fi
+          (cd ios-out && zip -qry Melodyne5Editor-iOS-unsigned.ipa Payload)
+
+      - name: Upload unsigned iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Melodyne5Editor-iOS-AUv3-Standalone-unsigned
+          path: ios-out/Melodyne5Editor-iOS-unsigned.ipa

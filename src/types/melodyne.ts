@@ -5,6 +5,18 @@ export type AlgorithmType =
   | 'percussive'
   | 'universal';
 
+export type InstrumentProfile =
+  | 'auto'
+  | 'vocal'
+  | 'bass'
+  | 'piano'
+  | 'guitar-acoustic'
+  | 'guitar-electric'
+  | 'strings-brass'
+  | 'drums'
+  | 'synth-pad'
+  | 'mix';
+
 export type ToolGroupId =
   | 'main'
   | 'pitch'
@@ -174,6 +186,7 @@ export interface ProjectState {
   name: string;
   sourceId: DemoTrackId | 'uploaded' | 'recorded';
   algorithm: AlgorithmType;
+  instrumentProfile?: InstrumentProfile;
   bpm: number;
   timeSigNum: number;
   timeSigDen: number;

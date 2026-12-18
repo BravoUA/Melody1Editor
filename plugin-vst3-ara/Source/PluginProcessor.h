@@ -21,13 +21,16 @@ struct TransferStateSnapshot
 };
 
 class MelodyneAudioProcessor : public juce::AudioProcessor,
-                               public juce::AudioProcessorARAExtension
+#if JucePlugin_Enable_ARA
+                               public juce::AudioProcessorARAExtension,
+#endif
+                               private juce::Timer
 {
 public:
     static constexpr double kMaxDurationSec = 600.0;
 
     MelodyneAudioProcessor();
-    ~MelodyneAudioProcessor() override = default;
+    ~MelodyneAudioProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -52,20 +55,29 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    /** Called by the WebView editor when the user commits edits (single or chunked). */
     bool applyRenderedWavBase64 (const juce::String& wavBase64,
                                  const juce::String& projectJson,
                                  MelodyneARADocumentController* explicitController = nullptr);
     bool applyRenderedWavBytes (const void* data,
                                 size_t sizeInBytes,
                                 const juce::String& projectJson,
-                                MelodyneARADocumentController* explicitController = nullptr);
+                                MelodyneARADocumentController* explicitController = nullptr,
+                                bool isPatch = false,
+                                double patchStartSec = 0.0);
 
-    void beginCommit();
-    void appendCommitChunk (const juce::String& wavBase64Part, const juce::String& jsonPart);
+    // Chunked commit assembly (supports both postMessage and resource-provider URL-safe base64)
+    void beginCommit (bool isPatch = false, double patchStartSec = 0.0);
+    void appendCommitChunk (const juce::String& wavBase64Part, const juce::String& jsonPart, bool urlSafe = false);
+    void appendCommitJsonBase64Url (const juce::String& jsonBase64UrlPart);
     bool finishCommit (MelodyneARADocumentController* explicitController = nullptr);
+    void bumpCommitPing() noexcept { commitPingSeq.fetch_add (1, std::memory_order_release); }
+
     uint64_t getCommitSeq() const noexcept { return commitSeq.load (std::memory_order_acquire); }
+    uint64_t getCommitPingSeq() const noexcept { return commitPingSeq.load (std::memory_order_acquire); }
     bool getCommitOk() const noexcept { return commitOk.load (std::memory_order_acquire); }
+    juce::String getCommitError() const;
+    bool hasEditedAudio (MelodyneARADocumentController* explicitController = nullptr) const noexcept;
+    void clearEditedAudio (MelodyneARADocumentController* explicitController = nullptr);
 
     void setActiveTimelineAlignment (double offsetSec, bool aligned) noexcept;
     double getActiveTimelineOffsetSec() const noexcept { return activeTimelineOffsetSec.load (std::memory_order_relaxed); }
@@ -73,7 +85,7 @@ public:
     void setBypass (bool shouldBypass, MelodyneARADocumentController* explicitController = nullptr);
     bool isBypassed() const noexcept;
 
-    // Classic Melodyne-style live Transfer capture (works even when ARA2 is not bound)
+    // Processor-owned live Transfer capture (keeps running even when the editor window is closed)
     void startTransfer();
     void stopTransfer();
     void cancelTransfer();
@@ -88,10 +100,17 @@ public:
     juce::String getSavedProjectJson (MelodyneARADocumentController* explicitController = nullptr) const;
 
     MelodyneARADocumentController* getMelodyneARAController() const noexcept;
+    const void* getTrackEditKey() const noexcept;
+    void attachPendingRestoredToAra (MelodyneARADocumentController* explicitController = nullptr);
+    bool isAraActive() const noexcept;
 
 private:
+    void timerCallback() override;
     bool captureTransferIfArmed (const juce::AudioBuffer<float>& buffer) noexcept;
     void drainFifoSamples (bool appendToCapture);
+    void setCommitError (const juce::String& err);
+    void persistEditedBufferToDiskIfDirty();
+    void updateTimerRunning();
 
     std::atomic<bool> hostPlaying { false };
     std::atomic<double> hostTimeSec { 0.0 };
@@ -103,9 +122,14 @@ private:
 
     mutable juce::SpinLock nonAraLock;
     std::shared_ptr<const RenderedEditBuffer> nonAraEditedBuffer;
+    std::shared_ptr<const RenderedEditBuffer> pendingRestoredAraBuffer;
     juce::String nonAraProjectJson;
+    juce::String lastCommitError;
+    bool editedDiskDirty = false;
+    juce::String transferCacheId;
+    juce::String editedCacheId;
 
-    // Lock-free SPSC ring buffer for Transfer mode (audio thread writes, message thread drains)
+    // Lock-free SPSC ring buffer for Transfer mode (audio thread writes, processor timer drains)
     static constexpr int kTransferRingSamples = 131072;
     juce::AbstractFifo transferFifo { kTransferRingSamples };
     juce::AudioBuffer<float> transferRing { 2, kTransferRingSamples };
@@ -131,7 +155,11 @@ private:
     // Message-thread chunked commit assembly
     juce::MemoryBlock pendingCommitWavBytes;
     std::string pendingCommitJson;
+    bool pendingCommitIsPatch = false;
+    double pendingCommitPatchStartSec = 0.0;
+    bool pendingCommitFailed = false;
     std::atomic<uint64_t> commitSeq { 0 };
+    std::atomic<uint64_t> commitPingSeq { 0 };
     std::atomic<bool> commitOk { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MelodyneAudioProcessor)

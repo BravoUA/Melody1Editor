@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Minus, Plus, Volume2, VolumeX } from 'lucide-react';
+import { ArrowRightToLine, Maximize2, Minus, Plus, Volume2, VolumeX } from 'lucide-react';
 import type {
   ChordEvent,
   ChordQuality,
@@ -10,6 +10,7 @@ import type {
   TimeGridMode,
   ViewOptions,
 } from '../types/melodyne';
+import { getInstrumentProfileConfig } from '../audio/instrumentProfiles';
 import {
   beatToSec,
   CHORD_TEMPLATES,
@@ -67,6 +68,10 @@ interface NoteEditorStageProps {
   playheadSec: number;
   playheadRef: React.MutableRefObject<number>;
   isPlaying: boolean;
+  isHostPlaying?: boolean;
+  waveformPeaks?: Float32Array | null;
+  followPlayhead?: boolean;
+  onToggleFollowPlayhead?: () => void;
   onSeek: (sec: number) => void;
   loopEnabled: boolean;
   loopStartSec: number;
@@ -132,6 +137,10 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
   playheadSec,
   playheadRef,
   isPlaying,
+  isHostPlaying = false,
+  waveformPeaks,
+  followPlayhead = true,
+  onToggleFollowPlayhead,
   onSeek,
   loopEnabled,
   loopStartSec,
@@ -945,6 +954,28 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         mCtx.fillStyle = '#181A1E';
         mCtx.fillRect(0, 0, mw, mh);
 
+        if (waveformPeaks && waveformPeaks.length > 0) {
+          mCtx.fillStyle = 'rgba(148, 163, 184, 0.36)';
+          const peakCount = waveformPeaks.length;
+          const midY = mh * 0.5;
+          for (let x = 0; x < mw; x++) {
+            const p = waveformPeaks[Math.min(peakCount - 1, Math.floor((x / mw) * peakCount))];
+            const h = Math.max(0.8, p * (mh - 2));
+            mCtx.fillRect(x, midY - h * 0.5, 1, h);
+          }
+        }
+
+        if (waveformPeaks && waveformPeaks.length > 0) {
+          mCtx.fillStyle = 'rgba(148, 163, 184, 0.36)';
+          const peakCount = waveformPeaks.length;
+          const midY = mh * 0.5;
+          for (let x = 0; x < mw; x++) {
+            const p = waveformPeaks[Math.min(peakCount - 1, Math.floor((x / mw) * peakCount))];
+            const h = Math.max(0.8, p * (mh - 2));
+            mCtx.fillRect(x, midY - h * 0.5, 1, h);
+          }
+        }
+
         const active = notes.filter((n) => !n.isGhost);
         const minM = active.length ? Math.min(...active.map((n) => n.origPitch + n.pitchShift)) - 2 : 40;
         const maxM = active.length ? Math.max(...active.map((n) => n.origPitch + n.pitchShift)) + 2 : 80;
@@ -1033,6 +1064,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     midiToY,
     yToMidi,
     getMeterLevel,
+    waveformPeaks,
     renderTick,
   ]);
 
@@ -1045,7 +1077,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     if (!isPlaying) return;
     let raf = 0;
     const loop = () => {
-      if (!dragRef.current && !minimapDragRef.current) {
+      if (followPlayhead && !dragRef.current && !minimapDragRef.current) {
         const vp = viewportRef.current;
         const viewSpan = size.width / vp.pxPerSec;
         const cur = playheadRef.current;
@@ -1065,7 +1097,25 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, drawAll, playheadRef, size.width, totalSec]);
+  }, [isPlaying, followPlayhead, drawAll, playheadRef, size.width, totalSec]);
+
+  // Low-CPU page-turn auto-follow while the external DAW host (e.g. REAPER) is playing
+  useEffect(() => {
+    if (isPlaying || !isHostPlaying || !followPlayhead) return;
+    if (dragRef.current || minimapDragRef.current) return;
+    const vp = viewportRef.current;
+    const viewSpan = size.width / vp.pxPerSec;
+    const maxScroll = Math.max(0, totalSec - viewSpan);
+    if (maxScroll > 0.25 && playheadSec > vp.scrollXSec + viewSpan * 0.92 && vp.scrollXSec < maxScroll) {
+      const nextScroll = clamp(playheadSec - viewSpan * 0.08, 0, maxScroll);
+      if (Math.abs(nextScroll - vp.scrollXSec) > 0.05) {
+        setViewport((prev) => ({ ...prev, scrollXSec: nextScroll }));
+      }
+    } else if (playheadSec < vp.scrollXSec - 0.15 && vp.scrollXSec > 0.05) {
+      const nextScroll = clamp(playheadSec - viewSpan * 0.08, 0, maxScroll);
+      setViewport((prev) => ({ ...prev, scrollXSec: nextScroll }));
+    }
+  }, [isPlaying, isHostPlaying, followPlayhead, playheadSec, size.width, totalSec]);
 
   // Wheel zoom & scroll
   const handleWheel = useCallback(
@@ -1921,11 +1971,30 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
           <span aria-hidden="true">·</span>
           <span>{(project.sampleRate / 1000).toFixed(project.sampleRate % 1000 === 0 ? 0 : 1)} kHz</span>
           <span aria-hidden="true">·</span>
-          <span>{ALGORITHM_LABELS[project.algorithm]}</span>
+          <span>
+            {project.instrumentProfile && project.instrumentProfile !== 'auto'
+              ? `${getInstrumentProfileConfig(project.instrumentProfile).shortLabel} · ${ALGORITHM_LABELS[project.algorithm]}`
+              : ALGORITHM_LABELS[project.algorithm]}
+          </span>
         </div>
 
         {/* Zoom Controls */}
         <div className="flex items-center gap-0.5 shrink-0 border-l border-[#353941] pl-2">
+          {onToggleFollowPlayhead && (
+            <button
+              type="button"
+              onClick={onToggleFollowPlayhead}
+              className={`p-1 rounded mr-0.5 transition-colors ${
+                followPlayhead
+                  ? 'bg-[#302723] text-[#F28A46]'
+                  : 'text-[#B4BAC4] hover:text-white hover:bg-[#32363D]'
+              }`}
+              title="Слідувати за курсором"
+              aria-pressed={followPlayhead}
+            >
+              <ArrowRightToLine className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>

@@ -2,6 +2,61 @@
 #include "PluginEditor.h"
 #include <cmath>
 
+namespace
+{
+bool isSafeCacheId (const juce::String& id)
+{
+    return id.length() >= 16 && id.length() <= 80 && id.containsOnly ("0123456789abcdefABCDEF-_");
+}
+
+juce::File getCacheDirectory()
+{
+    auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                   .getChildFile ("Melodyne5Editor")
+                   .getChildFile ("Cache");
+    if (! dir.exists())
+        dir.createDirectory();
+    return dir;
+}
+
+/**
+ * Decodes standard RFC-4648 base64 (or URL-safe base64) into `dest`.
+ * NOTE: juce::MemoryBlock::fromBase64Encoding uses JUCE's proprietary "<len>." format
+ * and MUST NOT be used for JavaScript btoa() output.
+ */
+bool appendStandardBase64 (const juce::String& b64, juce::MemoryBlock& dest, bool urlSafe = false)
+{
+    if (b64.isEmpty())
+        return true;
+
+    juce::String s = b64;
+    if (urlSafe)
+    {
+        s = s.replaceCharacter ('-', '+').replaceCharacter ('_', '/');
+        while ((s.length() & 3) != 0)
+            s += '=';
+    }
+
+    juce::MemoryOutputStream out (dest, true);
+    return juce::Base64::convertFromBase64 (out, s);
+}
+
+bool encodeBufferToWav16 (const juce::AudioBuffer<float>& buf, double sr, juce::MemoryBlock& outWav)
+{
+    outWav.reset();
+    if (buf.getNumSamples() <= 0 || buf.getNumChannels() <= 0)
+        return false;
+    juce::WavAudioFormat wavFormat;
+    auto stream = std::make_unique<juce::MemoryOutputStream> (outWav, false);
+    std::unique_ptr<juce::AudioFormatWriter> writer (
+        wavFormat.createWriterFor (stream.release(), sr > 0.0 ? sr : 48000.0,
+                                   static_cast<unsigned int> (buf.getNumChannels()), 16, {}, 0));
+    if (writer == nullptr)
+        return false;
+    return writer->writeFromAudioSampleBuffer (buf, 0, buf.getNumSamples());
+}
+} // namespace
+
 MelodyneAudioProcessor::MelodyneAudioProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
@@ -10,15 +65,55 @@ MelodyneAudioProcessor::MelodyneAudioProcessor()
     transferRing.clear();
 }
 
+MelodyneAudioProcessor::~MelodyneAudioProcessor()
+{
+    stopTimer();
+}
+
+void MelodyneAudioProcessor::updateTimerRunning()
+{
+    bool needTimer = transferArmed.load (std::memory_order_acquire);
+    if (! needTimer)
+    {
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        needTimer = (pendingRestoredAraBuffer != nullptr);
+    }
+
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr || ! mm->isThisTheMessageThread())
+        return;
+
+    if (needTimer && ! isTimerRunning())
+        startTimerHz (30);
+    else if (! needTimer && isTimerRunning())
+        stopTimer();
+}
+
+void MelodyneAudioProcessor::timerCallback()
+{
+    if (transferArmed.load (std::memory_order_acquire))
+        drainTransferFifo();
+
+    attachPendingRestoredToAra (nullptr);
+    updateTimerRunning();
+}
+
 void MelodyneAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
+#if JucePlugin_Enable_ARA
     prepareToPlayForARA (sampleRate, samplesPerBlock, getMainBusNumOutputChannels(), getProcessingPrecision());
+    attachPendingRestoredToAra (nullptr);
+#else
+    juce::ignoreUnused (samplesPerBlock);
+#endif
 }
 
 void MelodyneAudioProcessor::releaseResources()
 {
+#if JucePlugin_Enable_ARA
     releaseResourcesForARA();
+#endif
 }
 
 bool MelodyneAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -26,15 +121,38 @@ bool MelodyneAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts)
     const auto out = layouts.getMainOutputChannelSet();
     if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
         return false;
-    return layouts.getMainInputChannelSet() == out;
+    const auto in = layouts.getMainInputChannelSet();
+    return in == out
+        || in == juce::AudioChannelSet::disabled()
+        || (in == juce::AudioChannelSet::mono() && out == juce::AudioChannelSet::stereo());
 }
 
 double MelodyneAudioProcessor::getTailLengthSeconds() const
 {
+#if JucePlugin_Enable_ARA
     double tail = 0.0;
     if (getTailLengthSecondsForARA (tail))
         return tail;
+#endif
     return 0.0;
+}
+
+bool MelodyneAudioProcessor::isAraActive() const noexcept
+{
+#if JucePlugin_Enable_ARA
+    return isBoundToARA();
+#else
+    return false;
+#endif
+}
+
+const void* MelodyneAudioProcessor::getTrackEditKey() const noexcept
+{
+#if JucePlugin_Enable_ARA
+    if (auto* pr = getPlaybackRenderer())
+        return static_cast<const void*> (pr);
+#endif
+    return static_cast<const void*> (this);
 }
 
 bool MelodyneAudioProcessor::captureTransferIfArmed (const juce::AudioBuffer<float>& buffer) noexcept
@@ -52,14 +170,9 @@ bool MelodyneAudioProcessor::captureTransferIfArmed (const juce::AudioBuffer<flo
     if (! shouldCapture)
     {
         if (transferRecording.load (std::memory_order_relaxed) && ! transferSeenPlay.load (std::memory_order_relaxed))
-        {
             shouldCapture = true;
-        }
-        else if (! transferRecording.load (std::memory_order_relaxed))
-        {
-            if (buffer.getMagnitude (0, n) > 0.001f)
-                shouldCapture = true;
-        }
+        else if (! transferRecording.load (std::memory_order_relaxed) && buffer.getMagnitude (0, n) > 0.001f)
+            shouldCapture = true;
     }
 
     if (shouldCapture)
@@ -115,7 +228,7 @@ void MelodyneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         }
     }
 
-    // When bound via ARA2 in REAPER, delegate playback to MelodyneARAPlaybackRenderer
+#if JucePlugin_Enable_ARA
     const auto realtime = isNonRealtime() ? juce::AudioProcessor::Realtime::no
                                           : juce::AudioProcessor::Realtime::yes;
     if (processBlockForARA (buffer, realtime, getPlayHead()))
@@ -123,12 +236,13 @@ void MelodyneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         captureTransferIfArmed (buffer);
         return;
     }
+#endif
 
-    // While Transfer is armed on a regular VST3 insert, capture dry input and pass it through untouched
+    // While Transfer is armed on a regular VST3/AUv3 insert, capture dry input and pass it through untouched
     if (captureTransferIfArmed (buffer))
         return;
 
-    // Non-ARA VST3 playback: play committed edited buffer aligned to its capture/timeline position
+    // Non-ARA playback: play committed edited buffer aligned to its capture/timeline position
     if (isBypassed() || ! hostPlaying.load (std::memory_order_relaxed))
         return;
 
@@ -212,6 +326,7 @@ void MelodyneAudioProcessor::startTransfer()
     transferStartSec.store (hostTimeSec.load (std::memory_order_relaxed), std::memory_order_relaxed);
 
     transferArmed.store (true, std::memory_order_release);
+    updateTimerRunning();
 }
 
 void MelodyneAudioProcessor::stopTransfer()
@@ -265,6 +380,12 @@ void MelodyneAudioProcessor::stopTransfer()
         if (wrote && ! wav.isEmpty())
         {
             const double startSec = transferStartSec.load (std::memory_order_relaxed);
+            const auto newId = juce::Uuid().toString();
+            const auto cacheDir = getCacheDirectory();
+            const auto outFile = cacheDir.getChildFile (newId + ".wav");
+            const bool savedToDisk = outFile.replaceWithData (wav.getData(), wav.getSize());
+
+            juce::String oldId;
             {
                 const juce::ScopedLock sl (transferWavLock);
                 capturedWav = std::move (wav);
@@ -272,6 +393,15 @@ void MelodyneAudioProcessor::stopTransfer()
                 capturedDurationSec = durSec;
                 capturedStartSec = startSec;
             }
+            {
+                const juce::SpinLock::ScopedLockType lock (nonAraLock);
+                oldId = transferCacheId;
+                transferCacheId = savedToDisk ? newId : juce::String();
+            }
+            if (isSafeCacheId (oldId) && oldId != newId)
+                cacheDir.getChildFile (oldId + ".wav").deleteFile();
+
+            clearEditedAudio (nullptr);
             setActiveTimelineAlignment (startSec, true);
             transferHasData.store (true, std::memory_order_release);
             transferRevision.fetch_add (1, std::memory_order_release);
@@ -283,6 +413,7 @@ void MelodyneAudioProcessor::stopTransfer()
     captureR.clear();
     captureR.shrink_to_fit();
     liveTransferDurSec.store (0.0, std::memory_order_relaxed);
+    updateTimerRunning();
 }
 
 void MelodyneAudioProcessor::cancelTransfer()
@@ -296,6 +427,7 @@ void MelodyneAudioProcessor::cancelTransfer()
     captureR.clear();
     captureR.shrink_to_fit();
     liveTransferDurSec.store (0.0, std::memory_order_relaxed);
+    updateTimerRunning();
 }
 
 void MelodyneAudioProcessor::drainTransferFifo()
@@ -350,51 +482,198 @@ void MelodyneAudioProcessor::setActiveTimelineAlignment (double offsetSec, bool 
 
 MelodyneARADocumentController* MelodyneAudioProcessor::getMelodyneARAController() const noexcept
 {
+#if JucePlugin_Enable_ARA
     if (auto* ext = getPlaybackRenderer())
         return juce::ARADocumentControllerSpecialisation::getSpecialisedDocumentController<MelodyneARADocumentController> (
             ext->getDocumentController());
     if (auto* ed = getEditorRenderer())
         return juce::ARADocumentControllerSpecialisation::getSpecialisedDocumentController<MelodyneARADocumentController> (
             ed->getDocumentController());
+#endif
     return nullptr;
+}
+
+void MelodyneAudioProcessor::attachPendingRestoredToAra (MelodyneARADocumentController* explicitController)
+{
+#if JucePlugin_Enable_ARA
+    auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
+    if (controller == nullptr || getPlaybackRenderer() == nullptr)
+        return;
+
+    std::shared_ptr<const RenderedEditBuffer> pending;
+    juce::String json;
+    {
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        if (pendingRestoredAraBuffer == nullptr)
+            return;
+        pending = std::move (pendingRestoredAraBuffer);
+        json = nonAraProjectJson;
+    }
+
+    const void* key = getTrackEditKey();
+    controller->setEditedAudio (key, std::move (pending), json);
+    controller->setBypass (key, standaloneBypass.load (std::memory_order_relaxed));
+#else
+    juce::ignoreUnused (explicitController);
+#endif
+}
+
+void MelodyneAudioProcessor::setCommitError (const juce::String& err)
+{
+    const juce::SpinLock::ScopedLockType lock (nonAraLock);
+    lastCommitError = err;
+}
+
+juce::String MelodyneAudioProcessor::getCommitError() const
+{
+    const juce::SpinLock::ScopedLockType lock (nonAraLock);
+    return lastCommitError;
+}
+
+bool MelodyneAudioProcessor::hasEditedAudio (MelodyneARADocumentController* explicitController) const noexcept
+{
+#if JucePlugin_Enable_ARA
+    auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
+    if (controller != nullptr && controller->hasEditedAudio (getTrackEditKey()))
+        return true;
+#else
+    juce::ignoreUnused (explicitController);
+#endif
+    const juce::SpinLock::ScopedLockType lock (nonAraLock);
+    return nonAraEditedBuffer != nullptr && nonAraEditedBuffer->audio.getNumSamples() > 0;
+}
+
+void MelodyneAudioProcessor::clearEditedAudio (MelodyneARADocumentController* explicitController)
+{
+#if JucePlugin_Enable_ARA
+    auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
+    if (controller != nullptr)
+        controller->clearEditedAudio (getTrackEditKey());
+#else
+    juce::ignoreUnused (explicitController);
+#endif
+    const juce::SpinLock::ScopedLockType lock (nonAraLock);
+    nonAraEditedBuffer.reset();
+    pendingRestoredAraBuffer.reset();
+    editedDiskDirty = true;
 }
 
 bool MelodyneAudioProcessor::applyRenderedWavBytes (const void* data,
                                                     size_t sizeInBytes,
                                                     const juce::String& projectJson,
-                                                    MelodyneARADocumentController* explicitController)
+                                                    MelodyneARADocumentController* explicitController,
+                                                    bool isPatch,
+                                                    double patchStartSec)
 {
-    if (data == nullptr || sizeInBytes == 0)
+    if (data == nullptr || sizeInBytes < 44)
+    {
+        setCommitError ("empty_wav");
         return false;
+    }
 
     juce::WavAudioFormat wavFormat;
     auto stream = std::make_unique<juce::MemoryInputStream> (data, sizeInBytes, false);
     std::unique_ptr<juce::AudioFormatReader> reader (wavFormat.createReaderFor (stream.release(), true));
     if (reader == nullptr || reader->lengthInSamples <= 0)
+    {
+        setCommitError ("invalid_wav");
         return false;
+    }
 
-    auto next = std::make_shared<RenderedEditBuffer>();
-    next->sampleRate = reader->sampleRate > 0.0 ? reader->sampleRate : 48000.0;
-    next->timelineOffsetSec = activeTimelineOffsetSec.load (std::memory_order_relaxed);
-    next->alignedToTimeline = activeAlignedToTimeline.load (std::memory_order_relaxed);
+    const double sr = reader->sampleRate > 0.0 ? reader->sampleRate : 48000.0;
+    const int readerCh = juce::jlimit (1, 2, static_cast<int> (reader->numChannels));
+    const juce::int64 maxSamples = static_cast<juce::int64> (sr * kMaxDurationSec);
 
-    const int numCh = juce::jlimit (1, 2, static_cast<int> (reader->numChannels));
-    const juce::int64 maxSamples = static_cast<juce::int64> (next->sampleRate * kMaxDurationSec);
-    const int numSamples = static_cast<int> (juce::jmin<juce::int64> (reader->lengthInSamples, maxSamples));
-    if (numSamples <= 0)
-        return false;
-
-    next->audio.setSize (numCh, numSamples, false, true, true);
-    reader->read (&next->audio, 0, numSamples, 0, true, numCh > 1);
-
+    std::shared_ptr<RenderedEditBuffer> next;
+    const void* trackKey = getTrackEditKey();
+#if JucePlugin_Enable_ARA
     auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
+#else
+    juce::ignoreUnused (explicitController);
+#endif
+
+    if (isPatch)
+    {
+        std::shared_ptr<const RenderedEditBuffer> base;
+#if JucePlugin_Enable_ARA
+        if (controller != nullptr)
+            base = controller->getEditedAudio (trackKey);
+#endif
+        if (base == nullptr)
+        {
+            const juce::SpinLock::ScopedLockType lock (nonAraLock);
+            base = nonAraEditedBuffer;
+        }
+
+        if (base == nullptr || base->audio.getNumSamples() <= 0 || std::abs (base->sampleRate - sr) > 1.5)
+        {
+            setCommitError ("no_base");
+            return false;
+        }
+
+        const int patchStart = juce::jmax (0, static_cast<int> (std::llround (patchStartSec * sr)));
+        const int patchLen = static_cast<int> (juce::jmin<juce::int64> (reader->lengthInSamples, maxSamples));
+        if (patchLen <= 0 || patchStart >= maxSamples)
+        {
+            setCommitError ("invalid_patch");
+            return false;
+        }
+
+        const int copyLen = static_cast<int> (juce::jmin<juce::int64> (patchLen, maxSamples - patchStart));
+        const int numCh = juce::jlimit (1, 2, juce::jmax (base->audio.getNumChannels(), readerCh));
+        const int newLen = juce::jmax (base->audio.getNumSamples(), patchStart + copyLen);
+
+        next = std::make_shared<RenderedEditBuffer>();
+        next->sampleRate = base->sampleRate;
+        next->timelineOffsetSec = base->timelineOffsetSec;
+        next->alignedToTimeline = base->alignedToTimeline;
+        next->audio.setSize (numCh, newLen, false, true, true);
+        for (int ch = 0; ch < numCh; ++ch)
+            next->audio.copyFrom (ch, 0, base->audio, ch % base->audio.getNumChannels(), 0, base->audio.getNumSamples());
+
+        juce::AudioBuffer<float> patchBuf (readerCh, copyLen);
+        reader->read (&patchBuf, 0, copyLen, 0, true, readerCh > 1);
+        for (int ch = 0; ch < numCh; ++ch)
+            next->audio.copyFrom (ch, patchStart, patchBuf, ch % readerCh, 0, copyLen);
+    }
+    else
+    {
+        const int numSamples = static_cast<int> (juce::jmin<juce::int64> (reader->lengthInSamples, maxSamples));
+        if (numSamples <= 0)
+        {
+            setCommitError ("empty_samples");
+            return false;
+        }
+
+        next = std::make_shared<RenderedEditBuffer>();
+        next->sampleRate = sr;
+        next->timelineOffsetSec = activeTimelineOffsetSec.load (std::memory_order_relaxed);
+        next->alignedToTimeline = activeAlignedToTimeline.load (std::memory_order_relaxed);
+        next->audio.setSize (readerCh, numSamples, false, true, true);
+        reader->read (&next->audio, 0, numSamples, 0, true, readerCh > 1);
+    }
+
+    juce::String effectiveJson = projectJson;
+    if (effectiveJson.isEmpty())
+    {
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        effectiveJson = nonAraProjectJson;
+    }
+
+#if JucePlugin_Enable_ARA
     if (controller != nullptr)
-        controller->setEditedAudio (next, projectJson);
+        controller->setEditedAudio (trackKey, next, effectiveJson);
+#else
+    juce::ignoreUnused (trackKey);
+#endif
 
     {
         const juce::SpinLock::ScopedLockType lock (nonAraLock);
         nonAraEditedBuffer = std::move (next);
-        nonAraProjectJson = projectJson;
+        pendingRestoredAraBuffer.reset();
+        nonAraProjectJson = effectiveJson;
+        editedDiskDirty = true;
+        lastCommitError.clear();
     }
 
     return true;
@@ -405,39 +684,82 @@ bool MelodyneAudioProcessor::applyRenderedWavBase64 (const juce::String& wavBase
                                                      MelodyneARADocumentController* explicitController)
 {
     juce::MemoryBlock decoded;
-    if (! decoded.fromBase64Encoding (wavBase64) || decoded.isEmpty())
+    if (! appendStandardBase64 (wavBase64, decoded, false) || decoded.isEmpty())
+    {
+        setCommitError ("base64_decode");
         return false;
-    return applyRenderedWavBytes (decoded.getData(), decoded.getSize(), projectJson, explicitController);
+    }
+    return applyRenderedWavBytes (decoded.getData(), decoded.getSize(), projectJson, explicitController, false, 0.0);
 }
 
-void MelodyneAudioProcessor::beginCommit()
+void MelodyneAudioProcessor::beginCommit (bool isPatch, double patchStartSec)
 {
     pendingCommitWavBytes.reset();
     pendingCommitJson.clear();
+    pendingCommitIsPatch = isPatch;
+    pendingCommitPatchStartSec = juce::jmax (0.0, patchStartSec);
+    pendingCommitFailed = false;
+    setCommitError ({});
 }
 
-void MelodyneAudioProcessor::appendCommitChunk (const juce::String& wavBase64Part, const juce::String& jsonPart)
+void MelodyneAudioProcessor::appendCommitChunk (const juce::String& wavBase64Part,
+                                                const juce::String& jsonPart,
+                                                bool urlSafe)
 {
+    if (pendingCommitFailed)
+        return;
+
     if (wavBase64Part.isNotEmpty())
     {
-        juce::MemoryBlock decoded;
-        if (decoded.fromBase64Encoding (wavBase64Part) && ! decoded.isEmpty())
-            pendingCommitWavBytes.append (decoded.getData(), decoded.getSize());
+        if (! appendStandardBase64 (wavBase64Part, pendingCommitWavBytes, urlSafe))
+        {
+            pendingCommitFailed = true;
+            setCommitError ("base64_chunk");
+            return;
+        }
     }
     if (jsonPart.isNotEmpty())
         pendingCommitJson.append (jsonPart.toRawUTF8(), jsonPart.getNumBytesAsUTF8());
 }
 
+void MelodyneAudioProcessor::appendCommitJsonBase64Url (const juce::String& jsonBase64UrlPart)
+{
+    if (pendingCommitFailed || jsonBase64UrlPart.isEmpty())
+        return;
+    juce::MemoryBlock decoded;
+    if (! appendStandardBase64 (jsonBase64UrlPart, decoded, true))
+    {
+        pendingCommitFailed = true;
+        setCommitError ("json_base64");
+        return;
+    }
+    if (! decoded.isEmpty())
+        pendingCommitJson.append (static_cast<const char*> (decoded.getData()), decoded.getSize());
+}
+
 bool MelodyneAudioProcessor::finishCommit (MelodyneARADocumentController* explicitController)
 {
-    const auto jsonStr = juce::String::fromUTF8 (pendingCommitJson.data(), static_cast<int> (pendingCommitJson.size()));
-    const bool ok = applyRenderedWavBytes (pendingCommitWavBytes.getData(),
-                                           pendingCommitWavBytes.getSize(),
-                                           jsonStr,
-                                           explicitController);
+    bool ok = false;
+    if (! pendingCommitFailed)
+    {
+        const auto jsonStr = pendingCommitJson.empty()
+                                 ? juce::String()
+                                 : juce::String::fromUTF8 (pendingCommitJson.data(),
+                                                           static_cast<int> (pendingCommitJson.size()));
+        ok = applyRenderedWavBytes (pendingCommitWavBytes.getData(),
+                                    pendingCommitWavBytes.getSize(),
+                                    jsonStr,
+                                    explicitController,
+                                    pendingCommitIsPatch,
+                                    pendingCommitPatchStartSec);
+    }
+
     pendingCommitWavBytes.reset();
     pendingCommitJson.clear();
     pendingCommitJson.shrink_to_fit();
+    pendingCommitIsPatch = false;
+    pendingCommitPatchStartSec = 0.0;
+    pendingCommitFailed = false;
 
     commitOk.store (ok, std::memory_order_release);
     commitSeq.fetch_add (1, std::memory_order_release);
@@ -447,15 +769,21 @@ bool MelodyneAudioProcessor::finishCommit (MelodyneARADocumentController* explic
 void MelodyneAudioProcessor::setBypass (bool shouldBypass, MelodyneARADocumentController* explicitController)
 {
     standaloneBypass.store (shouldBypass, std::memory_order_relaxed);
+#if JucePlugin_Enable_ARA
     auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
     if (controller != nullptr)
-        controller->setBypass (shouldBypass);
+        controller->setBypass (getTrackEditKey(), shouldBypass);
+#else
+    juce::ignoreUnused (explicitController);
+#endif
 }
 
 bool MelodyneAudioProcessor::isBypassed() const noexcept
 {
+#if JucePlugin_Enable_ARA
     if (auto* controller = getMelodyneARAController())
-        return controller->isBypassed();
+        return controller->isBypassed (getTrackEditKey());
+#endif
     return standaloneBypass.load (std::memory_order_relaxed);
 }
 
@@ -470,35 +798,194 @@ HostTransportSnapshot MelodyneAudioProcessor::getTransportSnapshot() const noexc
 
 juce::String MelodyneAudioProcessor::getSavedProjectJson (MelodyneARADocumentController* explicitController) const
 {
+    {
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        if (nonAraProjectJson.isNotEmpty())
+            return nonAraProjectJson;
+    }
+#if JucePlugin_Enable_ARA
     auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
     if (controller != nullptr)
+        return controller->getSavedProjectJson();
+#else
+    juce::ignoreUnused (explicitController);
+#endif
+    return {};
+}
+
+void MelodyneAudioProcessor::persistEditedBufferToDiskIfDirty()
+{
+    std::shared_ptr<const RenderedEditBuffer> bufCopy;
+    juce::String oldEditId;
     {
-        auto araJson = controller->getSavedProjectJson();
-        if (araJson.isNotEmpty())
-            return araJson;
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        if (! editedDiskDirty)
+            return;
+        editedDiskDirty = false;
+        bufCopy = nonAraEditedBuffer;
+        oldEditId = editedCacheId;
     }
-    const juce::SpinLock::ScopedLockType lock (nonAraLock);
-    return nonAraProjectJson;
+
+    const auto cacheDir = getCacheDirectory();
+    if (bufCopy == nullptr || bufCopy->audio.getNumSamples() <= 0)
+    {
+        if (isSafeCacheId (oldEditId))
+            cacheDir.getChildFile (oldEditId + "-edit.wav").deleteFile();
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        editedCacheId.clear();
+        return;
+    }
+
+    juce::MemoryBlock wav;
+    if (! encodeBufferToWav16 (bufCopy->audio, bufCopy->sampleRate, wav) || wav.isEmpty())
+        return;
+
+    const auto newId = juce::Uuid().toString();
+    if (cacheDir.getChildFile (newId + "-edit.wav").replaceWithData (wav.getData(), wav.getSize()))
+    {
+        if (isSafeCacheId (oldEditId) && oldEditId != newId)
+            cacheDir.getChildFile (oldEditId + "-edit.wav").deleteFile();
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        editedCacheId = newId;
+    }
 }
 
 void MelodyneAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    const auto json = getSavedProjectJson();
+    persistEditedBufferToDiskIfDirty();
+
+    juce::String projJson, tId, eId;
+    double tStart = 0.0;
+    {
+        const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        projJson = nonAraProjectJson;
+        tId = transferCacheId;
+        eId = editedCacheId;
+    }
+    if (projJson.isEmpty())
+        projJson = getSavedProjectJson (nullptr);
+    {
+        const juce::ScopedLock sl (transferWavLock);
+        tStart = capturedStartSec;
+    }
+
+    juce::DynamicObject::Ptr root = new juce::DynamicObject();
+    root->setProperty ("v", 2);
+    root->setProperty ("projectJson", projJson);
+    root->setProperty ("transferCacheId", tId);
+    root->setProperty ("transferStartSec", tStart);
+    root->setProperty ("editedCacheId", eId);
+    root->setProperty ("activeOffsetSec", activeTimelineOffsetSec.load (std::memory_order_relaxed));
+    root->setProperty ("activeAligned", activeAlignedToTimeline.load (std::memory_order_relaxed));
+    root->setProperty ("bypassed", isBypassed());
+
+    const auto payload = juce::JSON::toString (juce::var (root.get()), true);
     juce::MemoryOutputStream out (destData, true);
-    out.writeString (json);
+    out.writeString (payload);
 }
 
 void MelodyneAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (data == nullptr || sizeInBytes <= 0)
         return;
+
     juce::MemoryInputStream in (data, static_cast<size_t> (sizeInBytes), false);
-    const auto json = in.readString();
-    if (json.isNotEmpty())
+    const auto rawText = in.readString();
+    if (rawText.isEmpty())
+        return;
+
+    juce::String projJson;
+    juce::String tId, eId;
+    double tStart = 0.0;
+    double offsetSec = 0.0;
+    bool aligned = true;
+    bool bypassState = false;
+
+    const auto parsed = juce::JSON::parse (rawText);
+    if (auto* obj = parsed.getDynamicObject(); obj != nullptr && static_cast<int> (obj->getProperty ("v")) == 2)
+    {
+        projJson = obj->getProperty ("projectJson").toString();
+        tId = obj->getProperty ("transferCacheId").toString();
+        eId = obj->getProperty ("editedCacheId").toString();
+        tStart = static_cast<double> (obj->getProperty ("transferStartSec"));
+        offsetSec = static_cast<double> (obj->getProperty ("activeOffsetSec"));
+        aligned = static_cast<bool> (obj->getProperty ("activeAligned"));
+        bypassState = static_cast<bool> (obj->getProperty ("bypassed"));
+    }
+    else
+    {
+        projJson = rawText;
+    }
+
+    setActiveTimelineAlignment (offsetSec, aligned);
+    standaloneBypass.store (bypassState, std::memory_order_relaxed);
+
+    const auto cacheDir = getCacheDirectory();
+
+    // Restore cached Transfer WAV if present on disk
+    if (isSafeCacheId (tId))
+    {
+        const auto wavFile = cacheDir.getChildFile (tId + ".wav");
+        juce::MemoryBlock wav;
+        if (wavFile.existsAsFile() && wavFile.loadFileAsData (wav) && wav.getSize() >= 44)
+        {
+            juce::WavAudioFormat wavFormat;
+            auto s = std::make_unique<juce::MemoryInputStream> (wav.getData(), wav.getSize(), false);
+            std::unique_ptr<juce::AudioFormatReader> reader (wavFormat.createReaderFor (s.release(), true));
+            if (reader != nullptr && reader->lengthInSamples > 0 && reader->sampleRate > 0.0)
+            {
+                const juce::ScopedLock sl (transferWavLock);
+                capturedWav = std::move (wav);
+                capturedSampleRate = reader->sampleRate;
+                capturedDurationSec = static_cast<double> (reader->lengthInSamples) / reader->sampleRate;
+                capturedStartSec = tStart;
+                transferHasData.store (true, std::memory_order_release);
+                transferRevision.fetch_add (1, std::memory_order_release);
+            }
+        }
+    }
+
+    // Restore cached edited WAV so playback in REAPER works immediately even before opening the UI
+    std::shared_ptr<RenderedEditBuffer> restoredEdit;
+    if (isSafeCacheId (eId))
+    {
+        const auto editFile = cacheDir.getChildFile (eId + "-edit.wav");
+        juce::MemoryBlock wav;
+        if (editFile.existsAsFile() && editFile.loadFileAsData (wav) && wav.getSize() >= 44)
+        {
+            juce::WavAudioFormat wavFormat;
+            auto s = std::make_unique<juce::MemoryInputStream> (wav.getData(), wav.getSize(), false);
+            std::unique_ptr<juce::AudioFormatReader> reader (wavFormat.createReaderFor (s.release(), true));
+            if (reader != nullptr && reader->lengthInSamples > 0 && reader->sampleRate > 0.0)
+            {
+                restoredEdit = std::make_shared<RenderedEditBuffer>();
+                restoredEdit->sampleRate = reader->sampleRate;
+                restoredEdit->timelineOffsetSec = offsetSec;
+                restoredEdit->alignedToTimeline = aligned;
+                const int numCh = juce::jlimit (1, 2, static_cast<int> (reader->numChannels));
+                const int numSamples = static_cast<int> (juce::jmin<juce::int64> (
+                    reader->lengthInSamples, static_cast<juce::int64> (reader->sampleRate * kMaxDurationSec)));
+                restoredEdit->audio.setSize (numCh, numSamples, false, true, true);
+                reader->read (&restoredEdit->audio, 0, numSamples, 0, true, numCh > 1);
+            }
+        }
+    }
+
     {
         const juce::SpinLock::ScopedLockType lock (nonAraLock);
-        nonAraProjectJson = json;
+        nonAraProjectJson = projJson;
+        transferCacheId = isSafeCacheId (tId) ? tId : juce::String();
+        editedCacheId = isSafeCacheId (eId) ? eId : juce::String();
+        editedDiskDirty = false;
+        if (restoredEdit != nullptr)
+        {
+            nonAraEditedBuffer = restoredEdit;
+            pendingRestoredAraBuffer = restoredEdit;
+        }
     }
+
+    attachPendingRestoredToAra (nullptr);
+    updateTimerRunning();
 }
 
 juce::AudioProcessorEditor* MelodyneAudioProcessor::createEditor()

@@ -2,13 +2,16 @@ import type { NoteBlob, ProjectState } from '../types/melodyne';
 import { clamp } from './noteUtils';
 
 /**
- * Encodes an AudioBuffer into a standard stereo/mono PCM WAV Blob (16-bit or 24-bit).
+ * Encodes raw PCM Float32Array channels into a standard stereo/mono WAV ArrayBuffer (16-bit or 24-bit).
  */
-export function encodeAudioBufferToWav(buffer: AudioBuffer, bitDepth: 16 | 24 = 16): Blob {
-  const numChannels = Math.min(2, buffer.numberOfChannels);
-  const sampleRate = buffer.sampleRate;
+export function encodePcmChannelsToWavBuffer(
+  channels: Float32Array[],
+  sampleRate: number,
+  bitDepth: 16 | 24 = 16
+): ArrayBuffer {
+  const numChannels = Math.max(1, Math.min(2, channels.length));
   const bytesPerSample = bitDepth / 8;
-  const numFrames = buffer.length;
+  const numFrames = channels[0]?.length ?? 0;
   const blockAlign = numChannels * bytesPerSample;
   const dataSize = numFrames * blockAlign;
   const arrayBuffer = new ArrayBuffer(44 + dataSize);
@@ -27,22 +30,17 @@ export function encodeAudioBufferToWav(buffer: AudioBuffer, bitDepth: 16 | 24 = 
   view.setUint32(16, 16, true); // PCM chunk size
   view.setUint16(20, 1, true); // PCM format
   view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint32(24, Math.round(sampleRate), true);
+  view.setUint32(28, Math.round(sampleRate) * blockAlign, true);
   view.setUint16(32, blockAlign, true);
   view.setUint16(34, bitDepth, true);
   writeStr(36, 'data');
   view.setUint32(40, dataSize, true);
 
-  const channels: Float32Array[] = [];
-  for (let c = 0; c < numChannels; c++) {
-    channels.push(buffer.getChannelData(c));
-  }
-
   let offset = 44;
   for (let i = 0; i < numFrames; i++) {
     for (let c = 0; c < numChannels; c++) {
-      const sample = clamp(channels[c][i], -1, 1);
+      const sample = clamp(channels[c][i] ?? 0, -1, 1);
       if (bitDepth === 16) {
         const s = sample < 0 ? Math.round(sample * 0x8000) : Math.round(sample * 0x7fff);
         view.setInt16(offset, s, true);
@@ -57,7 +55,19 @@ export function encodeAudioBufferToWav(buffer: AudioBuffer, bitDepth: 16 | 24 = 
     }
   }
 
-  return new Blob([arrayBuffer], { type: 'audio/wav' });
+  return arrayBuffer;
+}
+
+/**
+ * Encodes an AudioBuffer into a standard stereo/mono PCM WAV Blob (16-bit or 24-bit).
+ */
+export function encodeAudioBufferToWav(buffer: AudioBuffer, bitDepth: 16 | 24 = 16): Blob {
+  const numChannels = Math.min(2, buffer.numberOfChannels);
+  const channels: Float32Array[] = [];
+  for (let c = 0; c < numChannels; c++) {
+    channels.push(buffer.getChannelData(c));
+  }
+  return new Blob([encodePcmChannelsToWavBuffer(channels, buffer.sampleRate, bitDepth)], { type: 'audio/wav' });
 }
 
 function writeVarLen(value: number, out: number[]): void {

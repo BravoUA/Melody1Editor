@@ -1,4 +1,7 @@
 #include "ARADocumentController.h"
+
+#if JucePlugin_Enable_ARA
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -130,14 +133,15 @@ bool MelodyneARAPlaybackRenderer::processBlock (juce::AudioBuffer<float>& buffer
 
     const auto blockStartSample = *timeInSamplesOpt;
     const auto blockEndSample = blockStartSample + numSamples;
+    const void* myKey = static_cast<const void*> (this);
 
     auto* controller = getMelodyneController();
-    const auto edited = (controller != nullptr && ! controller->isBypassed())
-                            ? controller->getEditedAudio()
+    const auto edited = (controller != nullptr && ! controller->isBypassed (myKey))
+                            ? controller->getEditedAudio (myKey)
                             : std::shared_ptr<const RenderedEditBuffer> {};
 
-    // 1. If edited audio was committed from the Melodyne editor and aligned to the timeline,
-    //    render it directly once across the block (avoids doubling when clips overlap).
+    // 1. If edited audio was committed for THIS renderer and aligned to the timeline,
+    //    render it directly once across the block (avoids doubling on overlapping clips).
     if (edited != nullptr && edited->alignedToTimeline
         && edited->audio.getNumSamples() > 0 && edited->sampleRate > 0.0)
     {
@@ -256,20 +260,93 @@ juce::ARAPlaybackRenderer* MelodyneARADocumentController::doCreatePlaybackRender
     return new MelodyneARAPlaybackRenderer (getDocumentController());
 }
 
-void MelodyneARADocumentController::setEditedAudio (std::shared_ptr<const RenderedEditBuffer> nextBuffer,
+void MelodyneARADocumentController::setEditedAudio (const void* trackKey,
+                                                    std::shared_ptr<const RenderedEditBuffer> nextBuffer,
                                                     const juce::String& projectJson)
 {
     const juce::SpinLock::ScopedLockType lock (stateLock);
-    editedBuffer = std::move (nextBuffer);
-    savedProjectJson = projectJson;
+    bool updated = false;
+    for (auto& entry : trackEdits)
+    {
+        if (entry.key == trackKey)
+        {
+            entry.buffer = std::move (nextBuffer);
+            updated = true;
+            break;
+        }
+    }
+    if (! updated)
+        trackEdits.push_back ({ trackKey, std::move (nextBuffer), false });
+
+    if (projectJson.isNotEmpty() && trackEdits.size() == 1)
+        savedProjectJson = projectJson;
 }
 
-std::shared_ptr<const RenderedEditBuffer> MelodyneARADocumentController::getEditedAudio() const noexcept
+void MelodyneARADocumentController::clearEditedAudio (const void* trackKey)
+{
+    const juce::SpinLock::ScopedLockType lock (stateLock);
+    for (auto& entry : trackEdits)
+    {
+        if (entry.key == trackKey)
+        {
+            entry.buffer.reset();
+            break;
+        }
+    }
+}
+
+std::shared_ptr<const RenderedEditBuffer> MelodyneARADocumentController::getEditedAudio (const void* trackKey) const noexcept
 {
     const juce::SpinLock::ScopedTryLockType lock (stateLock);
-    if (lock.isLocked())
-        return editedBuffer;
+    if (! lock.isLocked())
+        return {};
+    for (const auto& entry : trackEdits)
+    {
+        if (entry.key == trackKey)
+            return entry.buffer;
+    }
+    // Single uncommitted fallback if audio was pushed before renderer pointer was assigned
+    if (trackEdits.size() == 1 && trackEdits[0].key == nullptr)
+        return trackEdits[0].buffer;
     return {};
+}
+
+bool MelodyneARADocumentController::hasEditedAudio (const void* trackKey) const noexcept
+{
+    const juce::SpinLock::ScopedLockType lock (stateLock);
+    for (const auto& entry : trackEdits)
+    {
+        if (entry.key == trackKey)
+            return entry.buffer != nullptr && entry.buffer->audio.getNumSamples() > 0;
+    }
+    return false;
+}
+
+void MelodyneARADocumentController::setBypass (const void* trackKey, bool shouldBypass)
+{
+    const juce::SpinLock::ScopedLockType lock (stateLock);
+    for (auto& entry : trackEdits)
+    {
+        if (entry.key == trackKey)
+        {
+            entry.bypassed = shouldBypass;
+            return;
+        }
+    }
+    trackEdits.push_back ({ trackKey, {}, shouldBypass });
+}
+
+bool MelodyneARADocumentController::isBypassed (const void* trackKey) const noexcept
+{
+    const juce::SpinLock::ScopedTryLockType lock (stateLock);
+    if (! lock.isLocked())
+        return false;
+    for (const auto& entry : trackEdits)
+    {
+        if (entry.key == trackKey)
+            return entry.bypassed;
+    }
+    return false;
 }
 
 juce::String MelodyneARADocumentController::getSavedProjectJson() const
@@ -320,6 +397,7 @@ AraSourceInfo MelodyneARADocumentController::inspectPrimarySource (juce::ARAPlay
     if (doc == nullptr)
         return {};
 
+    const void* cacheKeyPtr = static_cast<const void*> (preferredRenderer);
     uint64_t key = hashMix (0xcbf29ce484222325ULL, getSourceRevision());
     key = hashMix (key, reinterpret_cast<uintptr_t> (preferredRenderer));
 
@@ -378,16 +456,16 @@ AraSourceInfo MelodyneARADocumentController::inspectPrimarySource (juce::ARAPlay
 
     if (firstEnabledSource == nullptr)
     {
-        cachedInspectKey = 0;
-        cachedInspectInfo = {};
+        inspectCache.erase (cacheKeyPtr);
         return {};
     }
 
     if (key == 0)
         key = 1;
 
-    if (key == cachedInspectKey && cachedInspectInfo.hasSource)
-        return cachedInspectInfo;
+    auto it = inspectCache.find (cacheKeyPtr);
+    if (it != inspectCache.end() && it->second.key == key && it->second.info.hasSource)
+        return it->second.info;
 
     AraSourceInfo info;
     juce::ARAAudioSourceReader reader (firstEnabledSource);
@@ -402,8 +480,7 @@ AraSourceInfo MelodyneARADocumentController::inspectPrimarySource (juce::ARAPlay
     durSec = juce::jmin (durSec, kMaxDurationSec);
     if (durSec <= 0.01)
     {
-        cachedInspectKey = 0;
-        cachedInspectInfo = {};
+        inspectCache.erase (cacheKeyPtr);
         return {};
     }
 
@@ -416,8 +493,7 @@ AraSourceInfo MelodyneARADocumentController::inspectPrimarySource (juce::ARAPlay
     info.sampleRate = sr;
     info.durationSec = durSec;
 
-    cachedInspectKey = key;
-    cachedInspectInfo = info;
+    inspectCache[cacheKeyPtr] = { key, info };
     return info;
 }
 
@@ -439,7 +515,6 @@ bool MelodyneARADocumentController::renderPrimarySourceToWavBytes (juce::ARAPlay
     if (doc == nullptr)
         return false;
 
-    // Collect enabled playback regions assigned to this instance's renderer
     std::vector<const juce::ARAPlaybackRegion*> enabledRegions;
     if (preferredRenderer != nullptr)
     {
@@ -590,3 +665,5 @@ const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory()
 {
     return juce::ARADocumentControllerSpecialisation::createARAFactory<MelodyneARADocumentController>();
 }
+
+#endif
