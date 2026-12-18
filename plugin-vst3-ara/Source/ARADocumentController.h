@@ -2,19 +2,32 @@
 
 #include <JuceHeader.h>
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 /**
- * Immutable stereo audio buffer rendered from the Melodyne DNA editor UI.
- * Swapped atomically so the real-time ARA playback thread never locks or allocates.
+ * Immutable stereo/mono audio buffer rendered from the Melodyne editor UI.
+ * Swapped via shared_ptr under a tiny SpinLock so the real-time audio thread never allocates.
  */
 struct RenderedEditBuffer
 {
     juce::AudioBuffer<float> audio;
     double sampleRate = 48000.0;
+    double timelineOffsetSec = 0.0;
+    bool alignedToTimeline = true;
+};
+
+struct AraSourceInfo
+{
+    bool hasSource = false;
+    uint64_t signature = 0;
+    juce::String name;
+    double sampleRate = 48000.0;
+    double durationSec = 0.0;
 };
 
 class MelodyneARADocumentController;
@@ -51,14 +64,16 @@ private:
 };
 
 /**
- * Owns the shared ARA2 document state for a REAPER project:
+ * Owns the shared ARA2 document state for a DAW project:
  * - caches edited PCM audio returned by the WebView editor
- * - persists/restores the Melodyne project JSON inside the DAW's .rpp archive
- * - signals the editor UI when a host audio source becomes available
+ * - persists/restores the Melodyne project JSON inside the DAW's archive
+ * - exposes live source inspection and raw WAV rendering (up to 600s) for the UI
  */
 class MelodyneARADocumentController : public juce::ARADocumentControllerSpecialisation
 {
 public:
+    static constexpr double kMaxDurationSec = 600.0;
+
     using juce::ARADocumentControllerSpecialisation::ARADocumentControllerSpecialisation;
 
     void setEditedAudio (std::shared_ptr<const RenderedEditBuffer> nextBuffer,
@@ -71,14 +86,26 @@ public:
 
     juce::String getSavedProjectJson() const;
 
-    /** Increments whenever REAPER updates an audio source's sample access. */
+    /** Increments whenever the host updates an audio source's properties or sample access. */
     uint64_t getSourceRevision() const noexcept { return sourceRevision.load (std::memory_order_acquire); }
 
-    /** Reads the primary ARA audio source into a WAV base64 payload (capped at 45s). */
-    bool readPrimarySourceAsWavBase64 (juce::String& outName,
-                                       double& outSampleRate,
-                                       double& outDurationSec,
-                                       juce::String& outWavBase64);
+    /**
+     * Inspects the primary ARA audio source(s) for the given playback renderer
+     * (falling back to document audio sources) and computes a live signature.
+     * Call on the message thread.
+     */
+    AraSourceInfo inspectPrimarySource (juce::ARAPlaybackRenderer* preferredRenderer);
+
+    /**
+     * Renders the primary ARA playback regions (or primary audio source if no regions
+     * are assigned yet) into a 16-bit PCM WAV MemoryBlock (capped at 600s).
+     * Call on the message thread.
+     */
+    bool renderPrimarySourceToWavBytes (juce::ARAPlaybackRenderer* preferredRenderer,
+                                        juce::MemoryBlock& outWav,
+                                        AraSourceInfo& outInfo,
+                                        double& outTimelineOffsetSec,
+                                        bool& outAlignedToTimeline);
 
 protected:
     juce::ARAPlaybackRenderer* doCreatePlaybackRenderer() override;
@@ -97,4 +124,8 @@ private:
     juce::String savedProjectJson;
     std::atomic<bool> bypassed { false };
     std::atomic<uint64_t> sourceRevision { 0 };
+
+    // Cached message-thread metadata so frequent polling avoids reopening ARAAudioSourceReader
+    uint64_t cachedInspectKey = 0;
+    AraSourceInfo cachedInspectInfo;
 };

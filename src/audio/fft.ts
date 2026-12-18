@@ -60,6 +60,19 @@ export function fftInPlace(real: Float32Array, imag: Float32Array): void {
   }
 }
 
+export function ifftInPlace(real: Float32Array, imag: Float32Array): void {
+  const n = real.length;
+  for (let i = 0; i < n; i++) {
+    imag[i] = -imag[i];
+  }
+  fftInPlace(real, imag);
+  const invN = 1 / n;
+  for (let i = 0; i < n; i++) {
+    real[i] *= invN;
+    imag[i] = -imag[i] * invN;
+  }
+}
+
 export function computeMagnitudeSpectrum(
   frame: Float32Array,
   window: Float32Array,

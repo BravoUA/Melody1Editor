@@ -181,9 +181,13 @@ export function gridToBeats(grid: TimeGridMode, pxPerBeat = 90): number {
     case '1/8T':
       return 1 / 3;
     case 'auto':
-      if (pxPerBeat < 36) return 2;
-      if (pxPerBeat < 65) return 1;
-      if (pxPerBeat < 120) return 0.5;
+      if (pxPerBeat < 4) return 32;
+      if (pxPerBeat < 8) return 16;
+      if (pxPerBeat < 16) return 8;
+      if (pxPerBeat < 26) return 4;
+      if (pxPerBeat < 42) return 2;
+      if (pxPerBeat < 72) return 1;
+      if (pxPerBeat < 125) return 0.5;
       return 0.25;
   }
 }
@@ -228,26 +232,33 @@ export function detectChordsFromNotes(
   durationSec: number,
   timeSigNum: number
 ): ChordEvent[] {
-  const active = notes.filter((n) => !n.isGhost && !n.muted);
+  const active = notes.filter((n) => !n.isGhost && !n.muted).sort((a, b) => a.startSec - b.startSec);
   if (active.length === 0) return [];
 
   const totalBeats = Math.ceil(secToBeat(durationSec, bpm) / timeSigNum) * timeSigNum;
   const stepBeats = timeSigNum; // 1 bar per chord analysis window
   const raw: ChordEvent[] = [];
+  let cursor = 0;
 
   for (let startBeat = 0; startBeat < totalBeats; startBeat += stepBeats) {
     const endBeat = Math.min(totalBeats, startBeat + stepBeats);
     const wStart = beatToSec(startBeat, bpm);
     const wEnd = beatToSec(endBeat, bpm);
 
+    while (cursor < active.length && active[cursor].startSec + active[cursor].durationSec <= wStart - 0.5) {
+      cursor++;
+    }
+
     const chroma = new Float64Array(12);
     let lowestMidi = 127;
     let lowestPc = -1;
     let totalWeight = 0;
 
-    for (const note of active) {
+    for (let i = Math.max(0, cursor - 12); i < active.length; i++) {
+      const note = active[i];
       const nStart = note.startSec;
-      const nEnd = note.startSec + note.durationSec;
+      if (nStart >= wEnd) break;
+      const nEnd = nStart + note.durationSec;
       const overlap = Math.min(wEnd, nEnd) - Math.max(wStart, nStart);
       if (overlap <= 0.02) continue;
 

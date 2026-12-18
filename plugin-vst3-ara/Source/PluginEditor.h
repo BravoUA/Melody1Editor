@@ -16,7 +16,7 @@ public:
 
 private:
     void timerCallback() override;
-    void pushHostStateToUI();
+    MelodyneARADocumentController* resolveARAController() const noexcept;
     std::optional<juce::WebBrowserComponent::Resource> provideResource (const juce::String& urlPath);
 
     MelodyneAudioProcessor& audioProcessor;
@@ -24,10 +24,12 @@ private:
     std::unique_ptr<juce::ZipFile> webUiZip;
     std::unique_ptr<juce::WebBrowserComponent> webView;
 
-    bool uiReady = false;
-    uint64_t lastPushedRevision = 0;
-    bool lastPlaying = false;
-    double lastTimeSec = -1.0;
+    // Cached ARA WAV bytes so repeated UI fetches don't re-read from the DAW
+    uint64_t cachedAraSignature = 0;
+    juce::MemoryBlock cachedAraWav;
+    double cachedAraOffsetSec = 0.0;
+    bool cachedAraAlignedToTimeline = true;
+    uint64_t manualRefreshNonce = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MelodyneAudioProcessorEditor)
 };

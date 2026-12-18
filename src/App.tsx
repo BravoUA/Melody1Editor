@@ -43,13 +43,13 @@ import {
   triggerBlobDownload,
 } from './audio/exporters';
 import {
-  base64ToBlob,
-  blobToBase64,
+  fetchHostAudio,
+  fetchHostState,
+  hasPotentialWebViewHost,
   isJuceHost,
-  notifyJuceUiReady,
+  sendHostCommand,
   sendJuceBypass,
-  sendJuceRenderedAudio,
-  subscribeJuceEvents,
+  sendJuceRenderedAudioChunked,
 } from './audio/juceBridge';
 import { buildVst3AraSourceZip } from './audio/vst3Package';
 import {
@@ -146,14 +146,37 @@ type OpenMenuId = 'file' | 'edit' | 'algorithm' | 'view' | null;
 
 const MAX_HISTORY = 45;
 
+function createEmptyDawProject(): ProjectState {
+  return {
+    name: 'Очікування аудіо з DAW',
+    sourceId: 'uploaded',
+    algorithm: 'melodic',
+    bpm: 120,
+    timeSigNum: 4,
+    timeSigDen: 4,
+    durationSec: 16,
+    sampleRate: 48000,
+    scale: { root: 0, scaleId: 'chromatic', referenceHz: 440 },
+    notes: [],
+    chords: [],
+    globalHarmonicEq: new Array(16).fill(1),
+    detectionThreshold: 0.25,
+  };
+}
+
 export default function App() {
   const engineRef = useRef<MelodyneAudioEngine | null>(null);
   if (!engineRef.current) {
     engineRef.current = new MelodyneAudioEngine();
   }
 
-  const [project, setProject] = useState<ProjectState>(() => buildDemoProject('poly-piano'));
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(['pp-5']));
+  const [inDawHost, setInDawHost] = useState<boolean>(() => isJuceHost());
+  const [project, setProject] = useState<ProjectState>(() =>
+    isJuceHost() ? createEmptyDawProject() : buildDemoProject('poly-piano')
+  );
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() =>
+    isJuceHost() ? new Set() : new Set(['pp-5'])
+  );
   const [history, setHistory] = useState<NoteBlob[][]>([]);
   const [future, setFuture] = useState<NoteBlob[][]>([]);
 
@@ -194,9 +217,9 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [playheadSec, setPlayheadSec] = useState(0);
   const playheadRef = useRef(0);
-  const [loopEnabled, setLoopEnabled] = useState(true);
+  const [loopEnabled, setLoopEnabled] = useState(() => !isJuceHost());
   const [loopStartSec, setLoopStartSec] = useState(0);
-  const [loopEndSec, setLoopEndSec] = useState(() => beatToSec(16, 92));
+  const [loopEndSec, setLoopEndSec] = useState(() => (isJuceHost() ? 16 : beatToSec(16, 92)));
 
   // Recording & analysis progress
   const [isRecording, setIsRecording] = useState(false);
@@ -451,18 +474,28 @@ export default function App() {
 
   // Run real DSP analysis on an AudioBuffer
   const runAnalysis = useCallback(
-    async (buffer: AudioBuffer, algorithm: AlgorithmType, name: string, sourceId: 'uploaded' | 'recorded') => {
+    async (
+      buffer: AudioBuffer,
+      algorithm: AlgorithmType | 'auto',
+      name: string,
+      sourceId: 'uploaded' | 'recorded'
+    ): Promise<ProjectState | null> => {
       stopPlayback(true);
-      setAnalysisProgress({ label: `Аналіз (${ALGORITHMS.find((a) => a.id === algorithm)?.label})…`, value: 0.05 });
+      const label =
+        algorithm === 'auto'
+          ? 'Аналіз аудіо (автовибір алгоритму)…'
+          : `Аналіз (${ALGORITHMS.find((a) => a.id === algorithm)?.label})…`;
+      setAnalysisProgress({ label, value: 0.05 });
       try {
         const result = await analyzeAudioBuffer(buffer, algorithm, project.scale.referenceHz, (p) => {
           setAnalysisProgress((prev) => (prev ? { ...prev, value: p } : null));
         });
         engineRef.current?.setOriginalBuffer(buffer);
+        const resolvedAlgo = result.algorithm;
         const nextProj: ProjectState = {
           name,
           sourceId,
-          algorithm,
+          algorithm: resolvedAlgo,
           bpm: result.bpm,
           timeSigNum: 4,
           timeSigDen: 4,
@@ -482,9 +515,12 @@ export default function App() {
         const first = result.notes.find((n) => !n.isGhost);
         setSelectedIds(first ? new Set([first.id]) : new Set());
         setBypass(false);
-        showToast(`Проаналізовано: ${result.notes.filter((n) => !n.isGhost).length} нот`);
+        const algoLabel = ALGORITHMS.find((a) => a.id === resolvedAlgo)?.label ?? resolvedAlgo;
+        showToast(`Проаналізовано: ${result.notes.filter((n) => !n.isGhost).length} нот · ${algoLabel}`);
+        return nextProj;
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Не вдалося проаналізувати аудіофайл.');
+        return null;
       } finally {
         setAnalysisProgress(null);
       }
@@ -516,13 +552,13 @@ export default function App() {
       try {
         setAnalysisProgress({ label: 'Декодування аудіофайлу…', value: 0.04 });
         const buffer = await engineRef.current!.decodeFile(file);
-        await runAnalysis(buffer, project.algorithm, file.name.replace(/\.[^.]+$/, ''), 'uploaded');
+        await runAnalysis(buffer, 'auto', file.name.replace(/\.[^.]+$/, ''), 'uploaded');
       } catch {
         setAnalysisProgress(null);
         showToast('Непідтримуваний формат аудіо. Спробуйте WAV, MP3, OGG або FLAC.');
       }
     },
-    [project.algorithm, runAnalysis, stopPlayback, showToast]
+    [runAnalysis, stopPlayback, showToast]
   );
 
   // Switch algorithm (re-analyzes uploaded/recorded audio buffer if present!)
@@ -728,26 +764,70 @@ export default function App() {
   }, [selectedIds, project.notes, commitNotes, patchSelected, showToast]);
 
   // JUCE 8 VST3/ARA2 native host integration (active only inside compiled plugin WebView2)
-  const inDawHost = useMemo(() => isJuceHost(), []);
   const [syncingDaw, setSyncingDaw] = useState(false);
+  const [hostInfo, setHostInfo] = useState({
+    isAraBound: false,
+    transferArmed: false,
+    transferRecording: false,
+    transferSec: 0,
+  });
+
+  // Fallback late-detection if WebView2 injects user script after initial JS parse
+  useEffect(() => {
+    if (inDawHost || !hasPotentialWebViewHost()) return;
+    let cancelled = false;
+    void fetchHostState(false).then((snap) => {
+      if (!cancelled && snap) {
+        setInDawHost(true);
+        setLoopEnabled(false);
+        setProject((prev) => (prev.sourceId === 'poly-piano' ? createEmptyDawProject() : prev));
+        setSelectedIds(new Set());
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [inDawHost]);
+
+  const toggleDawTransfer = useCallback(async () => {
+    if (!inDawHost) return;
+    if (hostInfo.transferArmed) {
+      await sendHostCommand('stopTransfer');
+      showToast('Transfer зупинено');
+    } else {
+      stopPlayback(false);
+      const ok = await sendHostCommand('startTransfer');
+      if (ok) {
+        setHostInfo((prev) => ({ ...prev, transferArmed: true, transferRecording: false, transferSec: 0 }));
+        showToast('Transfer активний — натисніть Play у DAW');
+      } else {
+        showToast('Не вдалося запустити Transfer.');
+      }
+    }
+  }, [inDawHost, hostInfo.transferArmed, stopPlayback, showToast]);
 
   const syncToDaw = useCallback(async () => {
-    if (!inDawHost || syncingDaw) return;
+    if (!inDawHost || syncingDaw || project.notes.length === 0) return;
     setSyncingDaw(true);
+    setAnalysisProgress({ label: 'Рендеринг аудіо для DAW…', value: 0.04 });
     try {
       const wavBlob = await engineRef.current!.renderToWav(project, 16, project.sampleRate || 48000, false);
-      const wavBase64 = await blobToBase64(wavBlob);
       const projectJson = await encodeProjectToJson(project).text();
-      sendJuceRenderedAudio(wavBase64, projectJson);
+      setAnalysisProgress({ label: 'Передача аудіо в DAW…', value: 0.1 });
+      const ok = await sendJuceRenderedAudioChunked(wavBlob, projectJson, (p) => {
+        setAnalysisProgress({ label: 'Передача аудіо в DAW…', value: 0.1 + p * 0.9 });
+      });
+      showToast(ok ? 'Правки застосовано в DAW' : 'Помилка передачі в DAW');
     } catch {
-      setSyncingDaw(false);
       showToast('Не вдалося передати аудіо в DAW.');
+    } finally {
+      setAnalysisProgress(null);
+      setSyncingDaw(false);
     }
   }, [inDawHost, syncingDaw, project, showToast]);
 
   const hostBridgeStateRef = useRef({
     runAnalysis,
-    algorithm: project.algorithm,
     bpm: project.bpm,
     timeSigNum: project.timeSigNum,
     isPlaying,
@@ -756,7 +836,6 @@ export default function App() {
   });
   hostBridgeStateRef.current = {
     runAnalysis,
-    algorithm: project.algorithm,
     bpm: project.bpm,
     timeSigNum: project.timeSigNum,
     isPlaying,
@@ -764,55 +843,142 @@ export default function App() {
     showToast,
   };
 
+  const lastAraSigRef = useRef('0');
+  const lastTransferRevRef = useRef('0');
+  const hasTransferLoadedRef = useRef(false);
+  const restoredSavedProjectRef = useRef(false);
+  const loadingHostAudioRef = useRef(false);
+  const lastHostPlayheadRef = useRef(-1);
+
   useEffect(() => {
     if (!inDawHost) return;
-    const unsubscribe = subscribeJuceEvents({
-      onAraAudioLoaded: async (payload) => {
+    let disposed = false;
+    let pollInFlight = false;
+
+    const restoreSavedIfPresent = async () => {
+      if (restoredSavedProjectRef.current || disposed) return;
+      const full = await fetchHostState(true);
+      if (disposed || !full?.savedProjectJson) return;
+      try {
+        const loaded = parseProjectJson(full.savedProjectJson);
+        restoredSavedProjectRef.current = true;
+        setProject(loaded);
+        setLoopStartSec(0);
+        setLoopEndSec(loaded.durationSec);
+        hostBridgeStateRef.current.showToast('Відновлено правки з проєкту DAW');
+      } catch {
+        /* ignore malformed archived state */
+      }
+    };
+
+    const poll = async () => {
+      if (disposed || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const snap = await fetchHostState(false);
+        if (disposed || !snap) return;
+
+        setHostInfo((prev) =>
+          prev.isAraBound === snap.isAraBound &&
+          prev.transferArmed === snap.transferArmed &&
+          prev.transferRecording === snap.transferRecording &&
+          Math.abs(prev.transferSec - snap.transferSec) < 0.08
+            ? prev
+            : {
+                isAraBound: snap.isAraBound,
+                transferArmed: snap.transferArmed,
+                transferRecording: snap.transferRecording,
+                transferSec: snap.transferSec,
+              }
+        );
+
         const s = hostBridgeStateRef.current;
-        try {
-          setAnalysisProgress({ label: `Отримання ARA2: ${payload.name}…`, value: 0.05 });
-          const blob = base64ToBlob(payload.wavBase64, 'audio/wav');
-          const buffer = await engineRef.current!.decodeFile(blob);
-          await s.runAnalysis(buffer, s.algorithm, payload.name || 'ARA Clip', 'uploaded');
-          if (payload.bpm >= 40 && payload.bpm <= 240) {
-            setProject((prev) => ({ ...prev, bpm: Math.round(payload.bpm) }));
+        const localTime = Math.max(0, snap.timeSec - (snap.activeOffsetSec || 0));
+        if (!s.isPlaying) {
+          playheadRef.current = localTime;
+          if (lcdRef.current) {
+            lcdRef.current.textContent =
+              s.timeDisplay === 'bars'
+                ? formatBarsBeats(localTime, snap.bpm || s.bpm, s.timeSigNum)
+                : formatTimecode(localTime);
           }
-        } catch {
-          setAnalysisProgress(null);
-          s.showToast('Не вдалося декодувати аудіо з ARA2.');
+          if (Math.abs(localTime - lastHostPlayheadRef.current) > (snap.playing ? 0.08 : 0.02)) {
+            lastHostPlayheadRef.current = localTime;
+            setPlayheadSec(localTime);
+          }
         }
-      },
-      onHostTransport: (snap) => {
-        const s = hostBridgeStateRef.current;
-        playheadRef.current = Math.max(0, snap.timeSec);
-        if (lcdRef.current && !s.isPlaying) {
-          lcdRef.current.textContent =
-            s.timeDisplay === 'bars'
-              ? formatBarsBeats(snap.timeSec, snap.bpm || s.bpm, s.timeSigNum)
-              : formatTimecode(snap.timeSec);
+
+        // 1. New Transfer capture from DAW
+        if (snap.hasTransfer && snap.transferRevision !== lastTransferRevRef.current && !loadingHostAudioRef.current) {
+          loadingHostAudioRef.current = true;
+          lastTransferRevRef.current = snap.transferRevision;
+          hasTransferLoadedRef.current = true;
+          try {
+            setAnalysisProgress({ label: 'Отримання захоплення Transfer…', value: 0.05 });
+            const rawWav = await fetchHostAudio('transfer', snap.transferRevision);
+            if (disposed) return;
+            const buffer = await engineRef.current!.decodeFile(rawWav);
+            if (disposed) return;
+            await s.runAnalysis(buffer, 'auto', 'Захоплення з DAW', 'uploaded');
+            if (snap.bpm >= 40 && snap.bpm <= 240) {
+              setProject((prev) => ({ ...prev, bpm: Math.round(snap.bpm) }));
+            }
+          } catch {
+            setAnalysisProgress(null);
+            s.showToast('Не вдалося завантажити аудіо після Transfer.');
+          } finally {
+            loadingHostAudioRef.current = false;
+          }
+          return;
         }
-        if (!snap.playing) {
-          setPlayheadSec(Math.max(0, snap.timeSec));
+
+        // 2. New or updated ARA2 audio source from DAW
+        if (
+          snap.araSignature &&
+          snap.araSignature !== '0' &&
+          snap.araSignature !== lastAraSigRef.current &&
+          !hasTransferLoadedRef.current &&
+          !loadingHostAudioRef.current
+        ) {
+          loadingHostAudioRef.current = true;
+          lastAraSigRef.current = snap.araSignature;
+          try {
+            setAnalysisProgress({ label: `Отримання ARA2: ${snap.araName || 'кліп'}…`, value: 0.05 });
+            const rawWav = await fetchHostAudio('ara', snap.araSignature);
+            if (disposed) return;
+            const buffer = await engineRef.current!.decodeFile(rawWav);
+            if (disposed) return;
+            await s.runAnalysis(buffer, 'auto', snap.araName || 'ARA Audio', 'uploaded');
+            if (snap.bpm >= 40 && snap.bpm <= 240) {
+              setProject((prev) => ({ ...prev, bpm: Math.round(snap.bpm) }));
+            }
+            if (snap.hasSavedProject && !restoredSavedProjectRef.current) {
+              await restoreSavedIfPresent();
+            }
+          } catch {
+            setAnalysisProgress(null);
+            s.showToast('Не вдалося завантажити аудіо з ARA2.');
+          } finally {
+            loadingHostAudioRef.current = false;
+          }
+          return;
         }
-      },
-      onRestoreProject: (payload) => {
-        try {
-          const loaded = parseProjectJson(payload.projectJson);
-          setProject(loaded);
-          setLoopStartSec(0);
-          setLoopEndSec(loaded.durationSec);
-          hostBridgeStateRef.current.showToast('Відновлено правки з проєкту DAW');
-        } catch {
-          /* ignore malformed archived state */
+
+        // 3. Restore archived project notes when no ARA audio is bound yet
+        if (snap.hasSavedProject && !restoredSavedProjectRef.current && !loadingHostAudioRef.current && (!snap.araSignature || snap.araSignature === '0')) {
+          await restoreSavedIfPresent();
         }
-      },
-      onCommitAck: (ok) => {
-        setSyncingDaw(false);
-        hostBridgeStateRef.current.showToast(ok ? 'Правки застосовано в DAW' : 'Помилка передачі в DAW');
-      },
-    });
-    notifyJuceUiReady();
-    return unsubscribe;
+      } finally {
+        pollInFlight = false;
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(() => void poll(), 250);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
   }, [inDawHost]);
 
   // Global keyboard shortcuts
@@ -1326,15 +1492,36 @@ export default function App() {
           </div>
 
           {inDawHost && (
-            <button
-              type="button"
-              disabled={syncingDaw}
-              onClick={() => void syncToDaw()}
-              className="h-7 px-3 text-xs font-medium bg-[#32363D] hover:bg-[#3F454F] disabled:opacity-60 border border-[#4E5562] text-white rounded transition-colors whitespace-nowrap shrink-0"
-              title="Передати відредаговане аудіо в REAPER (ARA2)"
-            >
-              {syncingDaw ? 'Синхронізація…' : 'Застосувати в DAW'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => void toggleDawTransfer()}
+                className={`h-7 px-2.5 text-xs font-medium rounded border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  hostInfo.transferArmed
+                    ? 'bg-[#C9362B] border-[#E04F44] text-white'
+                    : 'bg-[#15171A] border-[#4E5562] text-[#E7E9ED] hover:bg-[#2A2D33]'
+                }`}
+                title="Захопити аудіо з доріжки DAW під час відтворення (Play)"
+              >
+                <Circle className="w-2.5 h-2.5 fill-current" />
+                <span>
+                  {hostInfo.transferRecording
+                    ? `Стоп ${formatTimecode(hostInfo.transferSec).slice(0, 5)}`
+                    : hostInfo.transferArmed
+                    ? 'Очікую Play…'
+                    : 'Transfer'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={syncingDaw || project.notes.length === 0}
+                onClick={() => void syncToDaw()}
+                className="h-7 px-3 text-xs font-medium bg-[#32363D] hover:bg-[#3F454F] disabled:opacity-50 border border-[#4E5562] text-white rounded transition-colors whitespace-nowrap shrink-0"
+                title="Передати відредаговане аудіо в DAW"
+              >
+                {syncingDaw ? 'Передача…' : 'Застосувати в DAW'}
+              </button>
+            </>
           )}
 
           <button
@@ -1565,6 +1752,18 @@ export default function App() {
           onUpdateChord={handleUpdateChord}
           onAuditionPitch={(midi, timbre) =>
             engineRef.current?.auditionPitch(midi, project.scale.referenceHz, timbre)
+          }
+          onAuditionNote={(note) =>
+            engineRef.current?.auditionNote(note, project.scale.referenceHz, project.algorithm)
+          }
+          emptyMessage={
+            inDawHost
+              ? hostInfo.transferArmed
+                ? 'Натисніть Play у DAW, щоб записати фрагмент доріжки, або зупиніть для завершення.'
+                : hostInfo.isAraBound
+                ? 'Очікування аудіо з ARA2… Переконайтесь, що на доріжці є аудіокліп, або натисніть «Transfer» чи перетягніть файл сюди.'
+                : 'Натисніть «Transfer» і запустіть Play у DAW, щоб завантажити доріжку, або перетягніть WAV/MP3 сюди.'
+              : undefined
           }
           playheadSec={playheadSec}
           playheadRef={playheadRef}
