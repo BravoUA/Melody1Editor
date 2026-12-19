@@ -185,6 +185,73 @@ function wrapPhase(p: number): number {
 }
 
 /**
+ * Parabolic sub-bin interpolation around a spectral magnitude peak `pk`
+ * returning refined fractional bin offset in [-0.5, +0.5].
+ */
+function parabolicBinOffset(mag: Float32Array, pk: number, maxBin: number): number {
+  if (pk <= 0 || pk >= maxBin) return 0;
+  const a = mag[pk - 1];
+  const b = mag[pk];
+  const c = mag[pk + 1];
+  const denom = a - 2 * b + c;
+  if (Math.abs(denom) < 1e-12) return 0;
+  return clamp((0.5 * (a - c)) / denom, -0.5, 0.5);
+}
+
+/**
+ * Smoothly matches processed slice RMS back toward the source slice RMS so heavy
+ * pitch shifts or formant edits do not dip or swell against neighboring original notes.
+ */
+function matchSliceRms(
+  inChannels: Float32Array[],
+  inOffset: number,
+  inLen: number,
+  outChannels: Float32Array[],
+  outOffset: number,
+  outLen: number,
+  minGain = 0.72,
+  maxGain = 1.42
+): void {
+  const numCh = Math.min(inChannels.length, outChannels.length);
+  if (numCh === 0 || inLen < 64 || outLen < 64) return;
+  let inSum = 0;
+  let outSum = 0;
+  let inCount = 0;
+  let outCount = 0;
+  const inStep = Math.max(1, Math.floor(inLen / 2048));
+  const outStep = Math.max(1, Math.floor(outLen / 2048));
+
+  for (let c = 0; c < numCh; c++) {
+    const ic = inChannels[c];
+    const iEnd = Math.min(ic.length, inOffset + inLen);
+    for (let i = Math.max(0, inOffset); i < iEnd; i += inStep) {
+      inSum += ic[i] * ic[i];
+      inCount++;
+    }
+    const oc = outChannels[c];
+    const oEnd = Math.min(oc.length, outOffset + outLen);
+    for (let i = Math.max(0, outOffset); i < oEnd; i += outStep) {
+      outSum += oc[i] * oc[i];
+      outCount++;
+    }
+  }
+  if (inCount === 0 || outCount === 0) return;
+  const inRms = Math.sqrt(inSum / inCount);
+  const outRms = Math.sqrt(outSum / outCount);
+  if (inRms < 1e-4 || outRms < 1e-4) return;
+  const rawGain = clamp(inRms / outRms, minGain, maxGain);
+  // Apply gentle damping (75%) so natural dynamic character stays intact
+  const gain = lerp(1, rawGain, 0.75);
+  if (Math.abs(gain - 1) < 0.03) return;
+  for (let c = 0; c < outChannels.length; c++) {
+    const oc = outChannels[c];
+    for (let i = 0; i < oc.length; i++) {
+      oc[i] *= gain;
+    }
+  }
+}
+
+/**
  * Extracts padded stereo/mono channels from a PCM audio buffer plus a mono sum for analysis.
  */
 function extractPaddedSlice(
@@ -353,6 +420,7 @@ function tdPsolaShift(
 
   const formantRatioBase = Math.pow(2, clamp(note.formantCents, -1200, 1200) / 1200);
   const stretchRatio = origLen / outLen;
+  const attackGuardU = clamp((0.018 * sr) / Math.max(1, outLen), 0, 0.22);
   let markIdx = 0;
 
   while (synPos < totalOut) {
@@ -375,6 +443,9 @@ function tdPsolaShift(
     const deltaSemi = evaluatePitchDelta(note, u) * pitchBlend;
     const pitchRatio = Math.pow(2, clamp(deltaSemi, -24, 24) / 12);
     const formantRatio = isUnvoiced ? 1 : lerp(1, formantRatioBase, pitchBlend);
+    // Attack-transient guard: keep initial consonant/hammer/pick onset un-duplicated on downward shifts
+    const inAttackGuard = useSibilanceProtection && u < attackGuardU && pitchRatio < 1;
+    const effectivePitchRatio = inAttackGuard ? lerp(1, pitchRatio, clamp(u / Math.max(1e-4, attackGuardU), 0, 1)) : pitchRatio;
 
     const halfWin = Math.max(16, Math.round(t0));
     const invHalf = Math.PI / halfWin;
@@ -392,7 +463,7 @@ function tdPsolaShift(
       norm[oi] += w;
     }
 
-    const synStep = clamp(t0 / pitchRatio, sr / (safeMaxHz * 1.25), sr / Math.max(22, safeMinHz * 0.78));
+    const synStep = clamp(t0 / effectivePitchRatio, sr / (safeMaxHz * 1.25), sr / Math.max(22, safeMinHz * 0.78));
     synPos += synStep;
   }
 
@@ -433,10 +504,6 @@ function cepstralFormantPvShift(
   const half = fftSize >> 1;
   const hop = fftSize >> 3;
   const win = createHannWindow(fftSize);
-  const omega = new Float32Array(half + 1);
-  for (let b = 0; b <= half; b++) {
-    omega[b] = (2 * Math.PI * b) / fftSize;
-  }
 
   const real = new Float32Array(fftSize);
   const imag = new Float32Array(fftSize);
@@ -541,7 +608,9 @@ function cepstralFormantPvShift(
             if (firstFrame) {
               peakSynPhase[b] = phase[b];
             } else {
-              const expected = omega[b] * anaHop;
+              const subOff = parabolicBinOffset(mag, b, half);
+              const refOmega = (2 * Math.PI * (b + subOff)) / fftSize;
+              const expected = refOmega * anaHop;
               const dPhase = wrapPhase(phase[b] - prevPhase[b] - expected);
               const instFreq = (expected + dPhase) / anaHop;
               peakSynPhase[b] = wrapPhase(prevSynPhase[b] + instFreq * hop * ratio);
@@ -746,10 +815,6 @@ function hpssUniversalShift(
   const half = fftSize >> 1;
   const hop = fftSize >> 3;
   const win = createHannWindow(fftSize);
-  const omega = new Float32Array(half + 1);
-  for (let b = 0; b <= half; b++) {
-    omega[b] = (2 * Math.PI * b) / fftSize;
-  }
 
   // Rolling 5-frame magnitude buffer for fast temporal harmonic median
   const magRing: Float32Array[] = [
@@ -853,7 +918,9 @@ function hpssUniversalShift(
         if (firstFrame) {
           peakSynPhase[b] = midPhase[b];
         } else {
-          const expected = omega[b] * anaHop;
+          const subOff = parabolicBinOffset(midMag, b, half);
+          const refOmega = (2 * Math.PI * (b + subOff)) / fftSize;
+          const expected = refOmega * anaHop;
           const dPhase = wrapPhase(midPhase[b] - prevMidPhase[b] - expected);
           const instFreq = (expected + dPhase) / anaHop;
           peakSynPhase[b] = wrapPhase(prevSynPhase[b] + instFreq * hop * ratio);
@@ -1077,6 +1144,9 @@ export function renderRealNoteSliceRaw(
     );
   }
 
+  if (needsPitchOrTime) {
+    matchSliceRms(channels, padSamples, origLen, outChannels, xfadeSamples, outLen);
+  }
   applyPostEditsAndXfade(outChannels, sr, outLen, xfadeSamples, note);
   return { channels: outChannels, startOffsetSec: xfadeSamples / sr };
 }
@@ -1147,10 +1217,6 @@ export function renderPolyphonicClusterRaw(
   const outLen = Math.max(fftSize, Math.ceil((paddedEnd - paddedStart) * sr));
 
   const win = createHannWindow(fftSize);
-  const omega = new Float32Array(half + 1);
-  for (let b = 0; b <= half; b++) {
-    omega[b] = (2 * Math.PI * b) / fftSize;
-  }
 
   const srcChs: Float32Array[] = [];
   const outAccum: Float32Array[] = [];
@@ -1293,7 +1359,9 @@ export function renderPolyphonicClusterRaw(
           synHarmPhase[slot] = midPhase[pk];
           synHarmInit[slot] = 1;
         } else {
-          const expected = omega[pk] * hop;
+          const subOff = parabolicBinOffset(midMag, pk, half);
+          const refOmega = (2 * Math.PI * (pk + subOff)) / fftSize;
+          const expected = refOmega * hop;
           const dPhase = wrapPhase(midPhase[pk] - prevPhase[pk] - expected);
           synHarmPhase[slot] = wrapPhase(synHarmPhase[slot] + (expected + dPhase) * ratio);
         }

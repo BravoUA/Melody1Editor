@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { MacroLevelState, MacroPitchState, MacroTimeState } from '../types/melodyne';
 
 export type ActiveMacroId = 'pitch' | 'time' | 'level' | null;
@@ -12,6 +12,12 @@ interface MacroPopoverProps {
   onApplyTime: (cfg: MacroTimeState) => void;
   onApplyLevel: (cfg: MacroLevelState) => void;
 }
+
+const PITCH_PRESETS: { label: string; pitchCenter: number; pitchDrift: number; snapToScale: boolean }[] = [
+  { label: 'М’яко', pitchCenter: 55, pitchDrift: 35, snapToScale: true },
+  { label: 'Природно', pitchCenter: 80, pitchDrift: 55, snapToScale: true },
+  { label: 'Щільно', pitchCenter: 100, pitchDrift: 92, snapToScale: true },
+];
 
 export const MacroPopover: React.FC<MacroPopoverProps> = ({
   active,
@@ -39,12 +45,31 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
     makeLoudQuieter: 45,
   });
 
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [active, onClose]);
+
   if (!active) return null;
 
   const scopeLabel = selectedCount > 0 ? `для ${selectedCount} вибраних` : `для всіх ${totalCount} нот`;
 
   return (
-    <div className="absolute right-4 top-12 z-40 w-72 bg-[#23262B] border border-[#121417] rounded-md shadow-2xl p-3.5 text-xs text-[#E7E9ED]">
+    <div
+      role="dialog"
+      aria-label={
+        active === 'pitch'
+          ? 'Макрос корекції висоти'
+          : active === 'time'
+          ? 'Макрос квантизації ритму'
+          : 'Макрос вирівнювання рівня'
+      }
+      className="absolute right-4 top-12 z-40 w-72 bg-[#23262B] border border-[#353A42] rounded-md shadow-2xl p-3.5 text-xs text-[#E7E9ED]"
+    >
       <div className="flex items-center justify-between pb-2 mb-3 border-b border-[#14161A]">
         <div>
           <div className="font-semibold">
@@ -56,17 +81,58 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
           </div>
           <div className="text-[11px] text-[#8C939E] mt-0.5">{scopeLabel}</div>
         </div>
-        <button type="button" onClick={onClose} className="text-[#8C939E] hover:text-white px-1 text-sm">
+        <button
+          type="button"
+          onClick={onClose}
+          className="text-[#8C939E] hover:text-white px-1.5 py-0.5 rounded text-sm leading-none transition-colors"
+          aria-label="Закрити"
+        >
           ×
         </button>
       </div>
 
       {active === 'pitch' && (
         <div className="flex flex-col gap-3">
+          <div className="grid grid-cols-3 gap-1">
+            {PITCH_PRESETS.map((preset) => {
+              const isMatch =
+                pitch.pitchCenter === preset.pitchCenter &&
+                pitch.pitchDrift === preset.pitchDrift &&
+                pitch.snapToScale === preset.snapToScale;
+              return (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() =>
+                    setPitch({
+                      ...pitch,
+                      pitchCenter: preset.pitchCenter,
+                      pitchDrift: preset.pitchDrift,
+                      snapToScale: preset.snapToScale,
+                      snapToChord: false,
+                    })
+                  }
+                  className={`py-1 text-[11px] rounded border transition-colors ${
+                    isMatch
+                      ? 'bg-[#312824] border-[#E26D28] text-[#F6A166]'
+                      : 'bg-[#181A1E] border-[#353941] text-[#B4BAC4] hover:text-white'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
           <label className="flex flex-col gap-1">
             <div className="flex justify-between">
               <span className="text-[#B4BAC4]">Центр висоти</span>
-              <span className="font-mono tabular-nums">{pitch.pitchCenter}%</span>
+              <span
+                onDoubleClick={() => setPitch({ ...pitch, pitchCenter: 85 })}
+                title="Подвійний клік — скинути"
+                className="font-mono tabular-nums cursor-pointer hover:text-[#F28A46]"
+              >
+                {pitch.pitchCenter}%
+              </span>
             </div>
             <input
               type="range"
@@ -80,7 +146,13 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
           <label className="flex flex-col gap-1">
             <div className="flex justify-between">
               <span className="text-[#B4BAC4]">Прибрати дрейф висоти</span>
-              <span className="font-mono tabular-nums">{pitch.pitchDrift}%</span>
+              <span
+                onDoubleClick={() => setPitch({ ...pitch, pitchDrift: 60 })}
+                title="Подвійний клік — скинути"
+                className="font-mono tabular-nums cursor-pointer hover:text-[#F28A46]"
+              >
+                {pitch.pitchDrift}%
+              </span>
             </div>
             <input
               type="range"
@@ -146,7 +218,13 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
           <label className="flex flex-col gap-1">
             <div className="flex justify-between">
               <span className="text-[#B4BAC4]">Сила квантизації</span>
-              <span className="font-mono tabular-nums">{time.intensity}%</span>
+              <span
+                onDoubleClick={() => setTime({ ...time, intensity: 75 })}
+                title="Подвійний клік — скинути"
+                className="font-mono tabular-nums cursor-pointer hover:text-[#F28A46]"
+              >
+                {time.intensity}%
+              </span>
             </div>
             <input
               type="range"
@@ -175,7 +253,13 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
           <label className="flex flex-col gap-1">
             <div className="flex justify-between">
               <span className="text-[#B4BAC4]">Підняти тихі ноти</span>
-              <span className="font-mono tabular-nums">{level.makeQuietLouder}%</span>
+              <span
+                onDoubleClick={() => setLevel({ ...level, makeQuietLouder: 55 })}
+                title="Подвійний клік — скинути"
+                className="font-mono tabular-nums cursor-pointer hover:text-[#F28A46]"
+              >
+                {level.makeQuietLouder}%
+              </span>
             </div>
             <input
               type="range"
@@ -189,7 +273,13 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
           <label className="flex flex-col gap-1">
             <div className="flex justify-between">
               <span className="text-[#B4BAC4]">Притишити гучні ноти</span>
-              <span className="font-mono tabular-nums">{level.makeLoudQuieter}%</span>
+              <span
+                onDoubleClick={() => setLevel({ ...level, makeLoudQuieter: 45 })}
+                title="Подвійний клік — скинути"
+                className="font-mono tabular-nums cursor-pointer hover:text-[#F28A46]"
+              >
+                {level.makeLoudQuieter}%
+              </span>
             </div>
             <input
               type="range"

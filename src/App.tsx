@@ -61,7 +61,9 @@ import {
   beatToSec,
   CHORD_TEMPLATES,
   detectChordsFromNotes,
+  detectKeyFromNotes,
   formatBarsBeats,
+  formatScaleLabel,
   formatTimecode,
   getChordAtBeat,
   makeChordLabel,
@@ -688,6 +690,14 @@ export default function App() {
     [project.sourceId, project.name, project.instrumentProfile, runAnalysis, resyncIfPlaying, showToast]
   );
 
+  const handleAutoDetectKey = useCallback(() => {
+    const active = project.notes.filter((n) => !n.isGhost && !n.muted);
+    if (active.length === 0) return;
+    const detected = detectKeyFromNotes(active, project.scale.referenceHz);
+    setProject((prev) => ({ ...prev, scale: detected }));
+    showToast(`Визначено тональність: ${formatScaleLabel(detected)}`);
+  }, [project.notes, project.scale.referenceHz, showToast]);
+
   // Real microphone recording
   const toggleRecording = useCallback(async () => {
     if (isRecording) {
@@ -1311,6 +1321,12 @@ export default function App() {
         togglePlay();
       } else if (e.key === 'l' || e.key === 'L' || e.key === 'д' || e.key === 'Д') {
         setLoopEnabled((v) => !v);
+      } else if (e.key === 'b' || e.key === 'B' || e.key === 'и' || e.key === 'И') {
+        const next = !bypass;
+        setBypass(next);
+        sendJuceBypass(next);
+        resyncIfPlaying(project, next, metronome);
+        showToast(next ? 'Режим A: Оригінал' : 'Режим B: Оброблено');
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
@@ -1348,7 +1364,20 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlay, undo, redo, project.notes, selectedIds, handleDeleteSelected, patchSelected, groupSubTool]);
+  }, [
+    togglePlay,
+    undo,
+    redo,
+    project,
+    bypass,
+    metronome,
+    resyncIfPlaying,
+    showToast,
+    selectedIds,
+    handleDeleteSelected,
+    patchSelected,
+    groupSubTool,
+  ]);
 
   const activeNoteCount = useMemo(() => project.notes.filter((n) => !n.isGhost).length, [project.notes]);
   const activeGroupId = useMemo(
@@ -2025,7 +2054,7 @@ export default function App() {
             </select>
           </div>
 
-          <div className="hidden lg:flex items-center gap-1.5">
+          <div className="hidden md:flex items-center gap-1.5">
             <span className="text-[#8C939E]">Інстр.:</span>
             <select
               value={project.instrumentProfile ?? 'auto'}
@@ -2094,7 +2123,7 @@ export default function App() {
                 ? 'bg-[#3C2F27] border-[#E26D28] text-[#F59A5B]'
                 : 'bg-[#1D2024] border-[#383D46] text-[#B4BAC4] hover:text-white'
             }`}
-            title="Порівняння A/B: прослухати оригінал без правок"
+            title="Порівняння A/B: прослухати оригінал без правок (B)"
           >
             {bypass ? 'Оригінал (A)' : 'Оброблено (B)'}
           </button>
@@ -2114,6 +2143,7 @@ export default function App() {
             onDeleteSelected={handleDeleteSelected}
             onSnapSelected={handleSnapSelected}
             onScaleChange={(scale: ScaleConfig) => setProject((prev) => ({ ...prev, scale }))}
+            onAutoDetectKey={handleAutoDetectKey}
             onGlobalHarmonicEqChange={(eq) => {
               setProject((prev) => {
                 const nextProj = { ...prev, globalHarmonicEq: eq };
@@ -2187,6 +2217,7 @@ export default function App() {
           }}
           getMeterLevel={() => engineRef.current?.getMeterLevel() ?? 0}
           onDropAudioFile={(file) => void handleImportAudioFile(file)}
+          onOpenAudioFile={() => audioInputRef.current?.click()}
         />
       </main>
 

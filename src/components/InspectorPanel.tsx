@@ -21,6 +21,7 @@ interface InspectorPanelProps {
   onDeleteSelected: () => void;
   onSnapSelected: () => void;
   onScaleChange: (scale: ScaleConfig) => void;
+  onAutoDetectKey?: () => void;
   onGlobalHarmonicEqChange: (eq: number[]) => void;
   onAuditionPitch: (midi: number, timbre?: NoteBlob['timbre']) => void;
   playheadSec: number;
@@ -50,37 +51,50 @@ const ParamSliderRow: React.FC<ParamSliderRowProps> = ({
   onChange,
   onCommit,
   disabled,
-}) => (
-  <div className="flex flex-col gap-1">
-    <div className="flex items-center justify-between text-[11px]">
-      <span className="text-[#A8AFB9]">{label}</span>
-      <button
-        type="button"
+}) => {
+  const isModified = !disabled && Math.abs(value - defaultValue) > Math.max(0.005, step * 0.6);
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className={`flex items-center gap-1.5 ${isModified ? 'text-[#E7E9ED]' : 'text-[#A8AFB9]'}`}>
+          {label}
+          {isModified && (
+            <span
+              className="inline-block w-1 h-1 rounded-full bg-[#F28A46] shrink-0"
+              aria-hidden="true"
+            />
+          )}
+        </span>
+        <button
+          type="button"
+          disabled={disabled}
+          onDoubleClick={() => {
+            onChange(defaultValue);
+            onCommit();
+          }}
+          className={`font-mono tabular-nums transition-colors ${
+            isModified ? 'text-[#F6A166] hover:text-white' : 'text-[#E7E9ED] hover:text-[#F28A46]'
+          } disabled:text-[#666C76]`}
+          title="Подвійний клік — скинути"
+        >
+          {valueText}
+        </button>
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
         disabled={disabled}
-        onDoubleClick={() => {
-          onChange(defaultValue);
-          onCommit();
-        }}
-        className="font-mono tabular-nums text-[#E7E9ED] hover:text-[#F28A46] disabled:text-[#666C76] transition-colors"
-        title="Подвійний клік — скинути"
-      >
-        {valueText}
-      </button>
+        onChange={(e) => onChange(Number(e.target.value))}
+        onPointerUp={onCommit}
+        onKeyUp={onCommit}
+        className="studio-slider w-full disabled:opacity-40"
+      />
     </div>
-    <input
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      value={value}
-      disabled={disabled}
-      onChange={(e) => onChange(Number(e.target.value))}
-      onPointerUp={onCommit}
-      onKeyUp={onCommit}
-      className="studio-slider w-full disabled:opacity-40"
-    />
-  </div>
-);
+  );
+};
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   project,
@@ -92,11 +106,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onDeleteSelected,
   onSnapSelected,
   onScaleChange,
+  onAutoDetectKey,
   onGlobalHarmonicEqChange,
   onAuditionPitch,
   playheadSec,
 }) => {
   const [tab, setTab] = useState<'note' | 'harmonics'>('note');
+  const [hoveredHarmonic, setHoveredHarmonic] = useState<number | null>(null);
   const eqBarRef = useRef<HTMLDivElement | null>(null);
   const draggingEqRef = useRef(false);
 
@@ -166,10 +182,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         <button
           type="button"
           onClick={() => setTab('note')}
-          className={`text-xs font-medium transition-colors border-r border-[#14161A] ${
+          className={`text-xs font-medium transition-colors border-r border-[#14161A] border-b-2 ${
             tab === 'note'
-              ? 'bg-[#23262B] text-white'
-              : 'text-[#8C939E] hover:text-[#D6DAE2]'
+              ? 'bg-[#23262B] text-white border-b-[#E26D28]'
+              : 'text-[#8C939E] hover:text-[#D6DAE2] border-b-transparent'
           }`}
         >
           Інспектор
@@ -177,10 +193,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         <button
           type="button"
           onClick={() => setTab('harmonics')}
-          className={`text-xs font-medium transition-colors ${
+          className={`text-xs font-medium transition-colors border-b-2 ${
             tab === 'harmonics'
-              ? 'bg-[#23262B] text-white'
-              : 'text-[#8C939E] hover:text-[#D6DAE2]'
+              ? 'bg-[#23262B] text-white border-b-[#E26D28]'
+              : 'text-[#8C939E] hover:text-[#D6DAE2] border-b-transparent'
           }`}
         >
           Обертони
@@ -196,9 +212,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <>
                   <div className="flex items-baseline justify-between gap-2">
                     <div className="flex items-baseline gap-2">
-                      <span className="text-2xl font-mono font-semibold tabular-nums tracking-tight text-white">
+                      <button
+                        type="button"
+                        onClick={() => onAuditionPitch(primary.origPitch + primary.pitchShift, primary.timbre)}
+                        className="text-2xl font-mono font-semibold tabular-nums tracking-tight text-white hover:text-[#F28A46] transition-colors rounded"
+                        title="Натисніть, щоб прослухати ноту"
+                      >
                         {noteInfo.name}
-                      </span>
+                      </button>
                       <span
                         className={`text-xs font-mono tabular-nums ${
                           Math.abs(noteInfo.cents) <= 5 ? 'text-[#7AB885]' : 'text-[#F28A46]'
@@ -488,7 +509,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 updateHarmonicFromPointer(e.clientX, e.clientY);
               }}
               onPointerMove={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const idx = clamp(Math.floor(((e.clientX - rect.left) / rect.width) * 16), 0, 15);
+                setHoveredHarmonic(idx);
                 if (draggingEqRef.current) updateHarmonicFromPointer(e.clientX, e.clientY);
+              }}
+              onPointerLeave={() => {
+                if (!draggingEqRef.current) setHoveredHarmonic(null);
               }}
               onPointerUp={() => {
                 if (draggingEqRef.current) {
@@ -504,6 +531,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 const natural = activeSpectrum[idx] ?? 0;
                 const heightPct = clamp((mult / 2) * 100, 2, 100);
                 const natPct = clamp(natural * 50, 2, 50);
+                const isHov = hoveredHarmonic === idx;
                 return (
                   <div key={idx} className="flex-1 h-full flex flex-col justify-end relative">
                     {/* Source natural partial reference */}
@@ -513,19 +541,34 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     />
                     {/* Active EQ multiplier bar */}
                     <div
-                      className="relative w-full bg-[#E26D28] rounded-t-[1px] transition-[height] duration-75"
-                      style={{ height: `${heightPct}%`, opacity: 0.45 + Math.min(0.55, natural + 0.25) }}
+                      className={`relative w-full rounded-t-[1px] transition-[height,background-color] duration-75 ${
+                        isHov ? 'bg-[#FFA05A]' : 'bg-[#E26D28]'
+                      }`}
+                      style={{ height: `${heightPct}%`, opacity: isHov ? 1 : 0.45 + Math.min(0.55, natural + 0.25) }}
                     />
                   </div>
                 );
               })}
             </div>
-            <div className="flex justify-between text-[10px] font-mono text-[#7E8591] px-0.5">
-              <span>1</span>
-              <span>4</span>
-              <span>8</span>
-              <span>12</span>
-              <span>16</span>
+            <div className="flex items-center justify-between text-[10px] font-mono text-[#7E8591] px-0.5 min-h-[14px]">
+              {hoveredHarmonic !== null ? (
+                <>
+                  <span className="text-[#F28A46]">H{hoveredHarmonic + 1}</span>
+                  <span className="tabular-nums text-[#D6DAE2]">
+                    {activeEq[hoveredHarmonic] > 0.01
+                      ? `${formatDb(20 * Math.log10(activeEq[hoveredHarmonic]))} · ${activeEq[hoveredHarmonic].toFixed(2)}×`
+                      : '−∞ dB · 0.00×'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span>1</span>
+                  <span>4</span>
+                  <span>8</span>
+                  <span>12</span>
+                  <span>16</span>
+                </>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-1.5 mt-1">
@@ -574,7 +617,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
       {/* Bottom Scale & Reference Tuning Section */}
       <div className="shrink-0 p-3.5 border-t border-[#14161A] bg-[#1E2126] flex flex-col gap-2">
-        <div className="text-xs font-semibold text-[#D6DAE2]">Тональність і стрій</div>
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold text-[#D6DAE2]">Тональність і стрій</span>
+          {onAutoDetectKey && (
+            <button
+              type="button"
+              onClick={onAutoDetectKey}
+              disabled={project.notes.filter((n) => !n.isGhost).length === 0}
+              className="text-[10px] font-medium text-[#F28A46] hover:text-[#FFA96B] disabled:text-[#5F6672] transition-colors"
+              title="Автоматично визначити тональність за нотами"
+            >
+              Визначити
+            </button>
+          )}
+        </div>
         <div className="grid grid-cols-[64px_1fr] gap-1.5">
           <select
             value={project.scale.root}
@@ -615,9 +671,29 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onScaleChange({ ...project.scale, referenceHz: v });
               }}
               className="w-16 bg-[#15171A] border border-[#353941] rounded px-1.5 py-0.5 text-right font-mono tabular-nums text-[11px] text-[#E7E9ED] focus:outline-none focus:border-[#E26D28]"
+              aria-label="Камертон A4 в герцах"
             />
             <span className="font-mono text-[#8C939E]">Hz</span>
           </div>
+        </div>
+        <div className="grid grid-cols-3 gap-1">
+          {[432, 440, 442].map((hz) => {
+            const active = Math.abs(project.scale.referenceHz - hz) < 0.2;
+            return (
+              <button
+                key={hz}
+                type="button"
+                onClick={() => onScaleChange({ ...project.scale, referenceHz: hz })}
+                className={`py-0.5 text-[10px] font-mono tabular-nums rounded border transition-colors ${
+                  active
+                    ? 'bg-[#312824] border-[#E26D28] text-[#F6A166]'
+                    : 'bg-[#17191D] border-[#2E3239] text-[#8C939E] hover:text-[#E7E9ED]'
+                }`}
+              >
+                {hz}
+              </button>
+            );
+          })}
         </div>
       </div>
     </aside>

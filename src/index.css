@@ -46,6 +46,18 @@
   button:disabled {
     cursor: not-allowed;
   }
+
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible {
+    outline: 1.5px solid #f28a46;
+    outline-offset: 1px;
+  }
+
+  ::selection {
+    background-color: rgba(226, 109, 40, 0.35);
+    color: #ffffff;
+  }
 }
 
 /* Precision matte studio range sliders */
@@ -54,9 +66,14 @@ input[type="range"].studio-slider {
   appearance: none;
   height: 4px;
   border-radius: 2px;
-  background: #17191d;
+  background: #15171b;
   outline: none;
   border: 1px solid #353941;
+  transition: border-color 140ms ease;
+}
+
+input[type="range"].studio-slider:hover:not(:disabled) {
+  border-color: #4f5561;
 }
 
 input[type="range"].studio-slider::-webkit-slider-thumb {
@@ -68,11 +85,23 @@ input[type="range"].studio-slider::-webkit-slider-thumb {
   background: #d5d9e0;
   border: 1px solid #121417;
   cursor: ew-resize;
-  transition: background-color 120ms ease;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  transition: background-color 120ms ease, transform 100ms ease, border-color 120ms ease;
 }
 
-input[type="range"].studio-slider::-webkit-slider-thumb:hover {
+input[type="range"].studio-slider:hover:not(:disabled)::-webkit-slider-thumb {
   background: #f28a46;
+  border-color: #1f140d;
+}
+
+input[type="range"].studio-slider:active:not(:disabled)::-webkit-slider-thumb {
+  background: #ff9f5d;
+  transform: scale(1.08);
+}
+
+input[type="range"].studio-slider:focus-visible {
+  outline: 1.5px solid #f28a46;
+  outline-offset: 2px;
 }
 
 input[type="range"].studio-slider::-moz-range-thumb {
@@ -82,6 +111,12 @@ input[type="range"].studio-slider::-moz-range-thumb {
   background: #d5d9e0;
   border: 1px solid #121417;
   cursor: ew-resize;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  transition: background-color 120ms ease, transform 100ms ease;
+}
+
+input[type="range"].studio-slider:hover:not(:disabled)::-moz-range-thumb {
+  background: #f28a46;
 }
 
 /* Subtle dark scrollbars for inspector panels */
@@ -98,4 +133,13 @@ input[type="range"].studio-slider::-moz-range-thumb {
 }
 .studio-scroll::-webkit-scrollbar-thumb:hover {
   background: #525863;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

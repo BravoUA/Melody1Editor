@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Download, FileAudio, FileJson, FileMusic, Package, X } from 'lucide-react';
 import type { ProjectState } from '../types/melodyne';
 
@@ -26,6 +26,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [busy, setBusy] = useState(false);
 
   const activeCount = project.notes.filter((n) => !n.isGhost && !n.muted).length;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
 
   const handleConfirm = async () => {
     if (format === 'midi') {
@@ -59,14 +67,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <div className="w-full max-w-lg bg-[#23262B] border border-[#3B4048] rounded-md shadow-2xl text-[#E7E9ED] overflow-hidden">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Експорт сесії та плагіна"
+        className="w-full max-w-lg bg-[#23262B] border border-[#3B4048] rounded-md shadow-2xl text-[#E7E9ED] overflow-hidden"
+      >
         <div className="flex items-center justify-between px-4 py-3 border-b border-[#14161A] bg-[#1D2024]">
           <h2 className="text-sm font-semibold">Експорт сесії та плагіна</h2>
           <button
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="text-[#8C939E] hover:text-white p-1 rounded"
+            className="text-[#8C939E] hover:text-white p-1 rounded transition-colors"
             aria-label="Закрити"
           >
             <X className="w-4 h-4" />
@@ -74,7 +87,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         </div>
 
         <div className="p-4 flex flex-col gap-4">
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <button
               type="button"
               onClick={() => setFormat('wav')}

@@ -39,8 +39,8 @@ import {
 } from '../audio/noteUtils';
 
 const PIANO_WIDTH = 64;
-const MIN_PITCH_MIDI = 28; // E1
-const MAX_PITCH_MIDI = 92; // G#6
+const MIN_PITCH_MIDI = 21; // A0 (full piano & 5-string bass low range)
+const MAX_PITCH_MIDI = 102; // F#7 (upper piano / violin / flute range)
 
 export interface ViewportState {
   scrollXSec: number;
@@ -81,6 +81,7 @@ interface NoteEditorStageProps {
   onMasterVolumeChange: (vol: number) => void;
   getMeterLevel: () => number;
   onDropAudioFile: (file: File) => void;
+  onOpenAudioFile?: () => void;
 }
 
 interface DragState {
@@ -150,6 +151,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
   onMasterVolumeChange,
   getMeterLevel,
   onDropAudioFile,
+  onOpenAudioFile,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -327,6 +329,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     const curPlaySec = isPlaying ? playheadRef.current : playheadSec;
     const notes = draftNotesRef.current ?? project.notes;
     const pxPerBeat = viewport.pxPerSec * (60 / project.bpm);
+    const soundingMidis = new Set<number>();
 
     // 1. MAIN NOTE EDITOR CANVAS
     const canvas = canvasRef.current;
@@ -477,6 +480,9 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
 
         for (const n of drawList) {
           if (n.isGhost && !noteAssignmentMode) continue;
+          if (isPlaying && !n.muted && !n.isGhost && curPlaySec >= n.startSec && curPlaySec <= n.startSec + n.durationSec) {
+            soundingMidis.add(Math.round(n.origPitch + n.pitchShift));
+          }
           const x1 = secToX(n.startSec);
           const x2 = secToX(n.startSec + n.durationSec);
           if (x2 < -20 || x1 > size.width + 20) continue;
@@ -678,6 +684,16 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
             ctx.stroke();
           }
 
+          // Subtle top specular bevel highlight for tactile depth
+          if (!n.muted && width > 8 && topPts.length >= 2) {
+            ctx.strokeStyle = isSelected ? 'rgba(255, 240, 224, 0.48)' : 'rgba(255, 232, 206, 0.3)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(topPts[0][0], topPts[0][1] + 0.9);
+            for (let i = 1; i < topPts.length; i++) ctx.lineTo(topPts[i][0], topPts[i][1] + 0.9);
+            ctx.stroke();
+          }
+
           ctx.restore();
 
           // Blob outline
@@ -720,11 +736,34 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
             ctx.setLineDash([]);
           }
 
+          // Subtle hover trim-edge bracket when hovering left/right boundary with main/time tool
+          if (
+            isHovered &&
+            (activeTool === 'main' || activeTool === 'time') &&
+            (hoveredInfo?.edge === 'left' || hoveredInfo?.edge === 'right') &&
+            !n.isGhost
+          ) {
+            const ex = hoveredInfo.edge === 'left' ? x1 + 1.5 : x2 - 1.5;
+            const eh = Math.max(8, baseHalfH * 0.9);
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.lineWidth = 2.2;
+            ctx.beginPath();
+            ctx.moveTo(ex, centerY - eh);
+            ctx.lineTo(ex, centerY + eh);
+            ctx.stroke();
+            ctx.strokeStyle = '#181B20';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(ex, centerY - eh);
+            ctx.lineTo(ex, centerY + eh);
+            ctx.stroke();
+          }
+
           // Compact note pitch label inside wide blobs (Melodyne 5 clarity)
           if (width >= 38 && viewport.pxPerSemitone >= 15 && !n.isGhost) {
             const info = midiToNoteName(n.origPitch + n.pitchShift);
             ctx.font = `600 10px "IBM Plex Mono", monospace`;
-            ctx.fillStyle = n.muted ? 'rgba(45, 50, 58, 0.7)' : 'rgba(255, 250, 244, 0.92)';
+            ctx.fillStyle = n.muted ? 'rgba(45, 50, 58, 0.7)' : 'rgba(255, 250, 244, 0.94)';
             ctx.textBaseline = 'middle';
             const label = width >= 74 && Math.abs(info.cents) >= 4 ? `${info.name} ${info.cents > 0 ? '+' : ''}${info.cents}` : info.name;
             ctx.fillText(label, x1 + 6, centerY - baseHalfH * 0.02);
@@ -762,9 +801,16 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
           ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
         }
 
-        // Playhead line
+        // Playhead line with subtle contrast halo so it stays crisp over orange blobs
         const phX = Math.round(secToX(curPlaySec)) + 0.5;
         if (phX >= -2 && phX <= size.width + 2) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+          ctx.lineWidth = 3.2;
+          ctx.beginPath();
+          ctx.moveTo(phX, 0);
+          ctx.lineTo(phX, size.height);
+          ctx.stroke();
+
           ctx.strokeStyle = '#C7381A';
           ctx.lineWidth = 1.6;
           ctx.beginPath();
@@ -806,20 +852,21 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
           const inScale = isMidiInScale(m, project.scale);
           const isRoot = pc === project.scale.root && project.scale.scaleId !== 'chromatic';
           const isPressed = pressedPianoMidi === m;
+          const isSoundingKey = isPlaying && soundingMidis.has(m);
 
           // Scale degree strip on far left
           pCtx.fillStyle = isRoot ? '#E26D28' : inScale ? '#4A505B' : '#202328';
           pCtx.fillRect(0, yTop + 0.5, scaleStripW - 1, Math.max(1, rowH - 1));
 
           // White key base
-          pCtx.fillStyle = isPressed ? '#F28A46' : black ? '#2B2E34' : '#ECEEF1';
+          pCtx.fillStyle = isPressed ? '#F28A46' : isSoundingKey ? (black ? '#8C4B26' : '#FAD5BA') : black ? '#2B2E34' : '#ECEEF1';
           pCtx.fillRect(scaleStripW, yTop, keyW, rowH);
 
           // Black key raised cap (Melodyne style crisp mini piano)
           if (black && !isPressed) {
-            pCtx.fillStyle = '#1D2025';
+            pCtx.fillStyle = isSoundingKey ? '#D96D2A' : '#1D2025';
             pCtx.fillRect(scaleStripW, yTop + 0.5, keyW * 0.68, Math.max(2, rowH - 1));
-            pCtx.fillStyle = '#D5D9DF';
+            pCtx.fillStyle = isSoundingKey ? '#FAD5BA' : '#D5D9DF';
             pCtx.fillRect(scaleStripW + keyW * 0.68, yTop, keyW * 0.32, rowH);
           }
 
@@ -835,7 +882,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
           // Octave & key labels
           if (pc === 0 || (viewport.pxPerSemitone >= 18 && !black)) {
             pCtx.font = pc === 0 ? '600 10px "IBM Plex Mono", monospace' : '500 9px "IBM Plex Mono", monospace';
-            pCtx.fillStyle = isPressed ? '#FFFFFF' : pc === 0 ? '#1C1F24' : '#5F6672';
+            pCtx.fillStyle = isPressed ? '#FFFFFF' : isSoundingKey ? '#7A2F08' : pc === 0 ? '#1C1F24' : '#5F6672';
             pCtx.textBaseline = 'middle';
             pCtx.textAlign = 'right';
             pCtx.fillText(midiToNoteName(m).name, PIANO_WIDTH - 4, yTop + rowH / 2 + 0.5);
@@ -955,7 +1002,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         mCtx.fillRect(0, 0, mw, mh);
 
         if (waveformPeaks && waveformPeaks.length > 0) {
-          mCtx.fillStyle = 'rgba(148, 163, 184, 0.36)';
+          mCtx.fillStyle = 'rgba(148, 163, 184, 0.38)';
           const peakCount = waveformPeaks.length;
           const midY = mh * 0.5;
           for (let x = 0; x < mw; x++) {
@@ -965,15 +1012,14 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
           }
         }
 
-        if (waveformPeaks && waveformPeaks.length > 0) {
-          mCtx.fillStyle = 'rgba(148, 163, 184, 0.36)';
-          const peakCount = waveformPeaks.length;
-          const midY = mh * 0.5;
-          for (let x = 0; x < mw; x++) {
-            const p = waveformPeaks[Math.min(peakCount - 1, Math.floor((x / mw) * peakCount))];
-            const h = Math.max(0.8, p * (mh - 2));
-            mCtx.fillRect(x, midY - h * 0.5, 1, h);
-          }
+        // Loop bracket overlay on minimap
+        if (loopEnabled && loopEndSec > loopStartSec) {
+          const mlx1 = (loopStartSec / totalSec) * mw;
+          const mlx2 = (loopEndSec / totalSec) * mw;
+          mCtx.fillStyle = 'rgba(226, 109, 40, 0.16)';
+          mCtx.fillRect(mlx1, 0, Math.max(2, mlx2 - mlx1), mh);
+          mCtx.fillStyle = 'rgba(242, 138, 70, 0.85)';
+          mCtx.fillRect(mlx1, 0, Math.max(2, mlx2 - mlx1), 1.5);
         }
 
         const active = notes.filter((n) => !n.isGhost);
@@ -1913,9 +1959,20 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
 
           {/* Empty state if user deleted all notes or awaiting DAW audio */}
           {activeNoteCount === 0 && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="bg-[#23262B]/90 border border-[#3B4048] rounded px-5 py-4 text-center text-sm text-[#D6DAE2] max-w-md">
-                {emptyMessage || 'Перетягніть аудіофайл (WAV, MP3, OGG, FLAC) сюди або відкрийте через меню Файл.'}
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
+              <div className="pointer-events-auto bg-[#23262B]/95 border border-[#3B4048] rounded-md px-6 py-5 text-center text-sm text-[#D6DAE2] max-w-md shadow-xl flex flex-col items-center gap-3">
+                <p className="leading-relaxed">
+                  {emptyMessage || 'Перетягніть аудіофайл (WAV, MP3, OGG, FLAC) сюди або відкрийте з комп’ютера для аналізу.'}
+                </p>
+                {onOpenAudioFile && (
+                  <button
+                    type="button"
+                    onClick={onOpenAudioFile}
+                    className="px-4 py-1.5 text-xs font-medium bg-[#E26D28] hover:bg-[#EB7B36] text-white rounded transition-colors"
+                  >
+                    Відкрити аудіофайл
+                  </button>
+                )}
               </div>
             </div>
           )}
