@@ -1751,7 +1751,8 @@ export function renderMixRangeRaw(
   project: ProjectState,
   bypass: boolean,
   rangeStartSec?: number,
-  rangeEndSec?: number
+  rangeEndSec?: number,
+  onProgress?: (progress: number) => void
 ): { channels: Float32Array[]; startSec: number; sampleRate: number } {
   const sr = original.sampleRate;
   const numCh = Math.min(2, original.numberOfChannels);
@@ -1784,7 +1785,10 @@ export function renderMixRangeRaw(
     outChannels.push(dst);
   }
 
+  onProgress?.(0.05);
+
   if (edited.length === 0) {
+    onProgress?.(1);
     return { channels: outChannels, startSec: exactStartSec, sampleRate: sr };
   }
 
@@ -1837,8 +1841,11 @@ export function renderMixRangeRaw(
       project.instrumentProfile
     );
     applyDuck(clusters.map((c) => [c.startSec, c.endSec]));
-    for (const c of clusters) {
-      if (c.endSec + SPLICE_XFADE_SEC <= exactStartSec || c.startSec - SPLICE_XFADE_SEC >= exactEndSec) continue;
+    const activeClusters = clusters.filter(
+      (c) => !(c.endSec + SPLICE_XFADE_SEC <= exactStartSec || c.startSec - SPLICE_XFADE_SEC >= exactEndSec)
+    );
+    for (let i = 0; i < activeClusters.length; i++) {
+      const c = activeClusters[i];
       const res = renderPolyphonicClusterRaw(
         original,
         c.notes,
@@ -1849,14 +1856,17 @@ export function renderMixRangeRaw(
         project.instrumentProfile
       );
       addClipRaw(res.channels, res.startSec);
+      onProgress?.(0.08 + ((i + 1) / Math.max(1, activeClusters.length)) * 0.82);
     }
   } else {
     applyDuck(edited.map((n) => [n.origStartSec, n.origStartSec + n.origDurationSec]));
-    for (const n of edited) {
-      if (n.muted) continue;
-      if (n.startSec + n.durationSec + SPLICE_XFADE_SEC <= exactStartSec || n.startSec - SPLICE_XFADE_SEC >= exactEndSec) {
-        continue;
-      }
+    const activeNotes = edited.filter(
+      (n) =>
+        !n.muted &&
+        !(n.startSec + n.durationSec + SPLICE_XFADE_SEC <= exactStartSec || n.startSec - SPLICE_XFADE_SEC >= exactEndSec)
+    );
+    for (let i = 0; i < activeNotes.length; i++) {
+      const n = activeNotes[i];
       const slice = renderRealNoteSliceRaw(
         original,
         n,
@@ -1866,10 +1876,13 @@ export function renderMixRangeRaw(
         project.instrumentProfile
       );
       addClipRaw(slice.channels, n.startSec - slice.startOffsetSec);
+      onProgress?.(0.08 + ((i + 1) / Math.max(1, activeNotes.length)) * 0.82);
     }
   }
 
+  onProgress?.(0.92);
   applyTruePeakLimiter(outChannels, sr, 0.985);
+  onProgress?.(1);
 
   return { channels: outChannels, startSec: exactStartSec, sampleRate: sr };
 }

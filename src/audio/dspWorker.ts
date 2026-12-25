@@ -33,6 +33,7 @@ export type DspWorkerRequest =
       bypass: boolean;
       rangeStartSec?: number;
       rangeEndSec?: number;
+      rawPcm?: boolean;
     };
 
 export type DspWorkerResponse =
@@ -50,6 +51,13 @@ export type DspWorkerResponse =
       type: 'renderDone';
       id: number;
       wavBuffer: ArrayBuffer;
+      startSec: number;
+    }
+  | {
+      type: 'renderPcmDone';
+      id: number;
+      channels: Float32Array[];
+      sampleRate: number;
       startSec: number;
     }
   | {
@@ -121,15 +129,36 @@ workerSelf.onmessage = async (ev: MessageEvent<DspWorkerRequest>) => {
       if (!storedSource || storedSourceId !== msg.sourceId) {
         throw new Error('Source PCM unavailable in worker');
       }
+      let lastReported = -1;
       const rendered = renderMixRangeRaw(
         storedSource,
         msg.project,
         msg.bypass,
         msg.rangeStartSec,
-        msg.rangeEndSec
+        msg.rangeEndSec,
+        (value) => {
+          if (value - lastReported >= 0.02 || value >= 0.99) {
+            lastReported = value;
+            workerSelf.postMessage({ type: 'progress', id: msg.id, value });
+          }
+        }
       );
-      const wavBuffer = encodePcmChannelsToWavBuffer(rendered.channels, rendered.sampleRate, msg.bitDepth);
-      workerSelf.postMessage({ type: 'renderDone', id: msg.id, wavBuffer, startSec: rendered.startSec }, [wavBuffer]);
+      if (msg.rawPcm) {
+        const transfer: Transferable[] = rendered.channels.map((ch) => ch.buffer);
+        workerSelf.postMessage(
+          {
+            type: 'renderPcmDone',
+            id: msg.id,
+            channels: rendered.channels,
+            sampleRate: rendered.sampleRate,
+            startSec: rendered.startSec,
+          },
+          transfer
+        );
+      } else {
+        const wavBuffer = encodePcmChannelsToWavBuffer(rendered.channels, rendered.sampleRate, msg.bitDepth);
+        workerSelf.postMessage({ type: 'renderDone', id: msg.id, wavBuffer, startSec: rendered.startSec }, [wavBuffer]);
+      }
     } catch (err) {
       workerSelf.postMessage({
         type: 'error',

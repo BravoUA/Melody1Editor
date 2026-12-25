@@ -82,6 +82,7 @@ interface NoteEditorStageProps {
   getMeterLevel: () => number;
   onDropAudioFile: (file: File) => void;
   onOpenAudioFile?: () => void;
+  referenceTracks?: { id: string; name: string; color: string; notes: NoteBlob[]; isReference: boolean }[];
 }
 
 interface DragState {
@@ -152,6 +153,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
   getMeterLevel,
   onDropAudioFile,
   onOpenAudioFile,
+  referenceTracks,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -188,11 +190,14 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
   const draftNotesRef = useRef<NoteBlob[] | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const rulerDragRef = useRef<'scrub' | 'loop-start' | 'loop-end' | 'loop-move' | null>(null);
+  const loopDragMetaRef = useRef<{ grabOffsetSec: number; loopLenSec: number } | null>(null);
   const minimapDragRef = useRef<{ mode: 'move' | 'left' | 'right'; startX: number; origStart: number; origSpan: number } | null>(null);
+  const manualScrollUntilRef = useRef(0);
   const prevSourceRef = useRef<string>('');
   const viewportRef = useRef<ViewportState>(viewport);
   viewportRef.current = viewport;
   const [renderTick, setRenderTick] = useState(0);
+  const beatPhaseSec = project.beatPhaseSec ?? 0;
 
   // Compute full timeline width (project duration + 1 bar of breathing room)
   const totalSec = useMemo(
@@ -407,11 +412,11 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         if (subStep * pxPerBeat < 6) {
           subStep = Math.max(subStep, gridToBeats('auto', pxPerBeat) || 1);
         }
-        const startBeat = Math.max(0, Math.floor(secToBeat(xToSec(0), project.bpm) / subStep) * subStep);
-        const endBeat = Math.ceil(secToBeat(xToSec(size.width), project.bpm) / subStep) * subStep;
+        const startBeat = Math.max(0, Math.floor(secToBeat(xToSec(0) - beatPhaseSec, project.bpm) / subStep) * subStep);
+        const endBeat = Math.ceil(secToBeat(xToSec(size.width) - beatPhaseSec, project.bpm) / subStep) * subStep;
         for (let b = startBeat; b <= endBeat + 0.0001; b += subStep) {
           const rb = Math.round(b * 1000) / 1000;
-          const x = Math.round(secToX(beatToSec(rb, project.bpm))) + 0.5;
+          const x = Math.round(secToX(beatPhaseSec + beatToSec(rb, project.bpm))) + 0.5;
           const isBar = Math.abs(rb % project.timeSigNum) < 0.002;
           const isBeat = Math.abs(rb - Math.round(rb)) < 0.002;
           ctx.strokeStyle = isBar
@@ -431,6 +436,33 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         if (endX < size.width) {
           ctx.fillStyle = 'rgba(40, 44, 52, 0.06)';
           ctx.fillRect(endX, 0, size.width - endX, size.height);
+        }
+
+        // Multi-track background overlay notes (other visible tracks & Reference track)
+        if (referenceTracks && referenceTracks.length > 0) {
+          for (const rt of referenceTracks) {
+            ctx.save();
+            for (const rn of rt.notes) {
+              if (rn.isGhost || rn.muted) continue;
+              const rx = secToX(rn.startSec);
+              const rw = Math.max(4, rn.durationSec * viewport.pxPerSec);
+              if (rx + rw < -4 || rx > size.width + 4) continue;
+              const ry = midiToY(rn.origPitch + rn.pitchShift);
+              const rh = Math.max(6, viewport.pxPerSemitone * 0.72);
+              ctx.globalAlpha = rt.isReference ? 0.3 : 0.18;
+              ctx.fillStyle = rt.color;
+              ctx.beginPath();
+              ctx.roundRect(rx, ry - rh * 0.5, rw, rh, 3);
+              ctx.fill();
+              ctx.globalAlpha = rt.isReference ? 0.75 : 0.42;
+              ctx.strokeStyle = rt.color;
+              ctx.lineWidth = rt.isReference ? 1.25 : 0.9;
+              if (rt.isReference) ctx.setLineDash([3, 2]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+            ctx.restore();
+          }
         }
 
         // Map notes by id for legato connector lines
@@ -932,13 +964,13 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         const pxPerBar = pxPerBeat * project.timeSigNum;
         const barStep = pxPerBar < 8 ? 16 : pxPerBar < 16 ? 8 : pxPerBar < 28 ? 4 : pxPerBar < 48 ? 2 : 1;
         const beatStep = pxPerBeat < 10 ? project.timeSigNum * barStep : pxPerBeat < 24 ? project.timeSigNum : 1;
-        const startBeat = Math.max(0, Math.floor(secToBeat(xToSec(0), project.bpm) / beatStep) * beatStep);
-        const endBeat = Math.ceil(secToBeat(xToSec(size.width), project.bpm));
+        const startBeat = Math.max(0, Math.floor(secToBeat(xToSec(0) - beatPhaseSec, project.bpm) / beatStep) * beatStep);
+        const endBeat = Math.ceil(secToBeat(xToSec(size.width) - beatPhaseSec, project.bpm));
         rCtx.font = '600 10px "IBM Plex Mono", monospace';
         rCtx.textBaseline = 'middle';
 
         for (let b = startBeat; b <= endBeat; b += beatStep) {
-          const x = Math.round(secToX(beatToSec(b, project.bpm))) + 0.5;
+          const x = Math.round(secToX(beatPhaseSec + beatToSec(b, project.bpm))) + 0.5;
           const isBar = b % project.timeSigNum === 0;
           rCtx.strokeStyle = isBar ? '#525A66' : '#8E96A4';
           rCtx.lineWidth = isBar ? 1 : 0.75;
@@ -957,6 +989,23 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
             const beatInBar = (b % project.timeSigNum) + 1;
             rCtx.fillStyle = '#6A7280';
             rCtx.fillText(`.${beatInBar}`, x + 3, 20);
+          }
+        }
+
+        // Tempo Map markers on ruler
+        if (project.tempoMap && project.tempoMap.length > 0) {
+          rCtx.font = '600 9px "IBM Plex Mono", monospace';
+          for (const tp of project.tempoMap) {
+            const tx = secToX(tp.sec);
+            if (tx < -24 || tx > size.width + 24) continue;
+            rCtx.strokeStyle = tp.curve === 'linear' ? '#4FA6E0' : '#E26D28';
+            rCtx.lineWidth = 1;
+            rCtx.beginPath();
+            rCtx.moveTo(tx + 0.5, 8);
+            rCtx.lineTo(tx + 0.5, rH);
+            rCtx.stroke();
+            rCtx.fillStyle = tp.curve === 'linear' ? '#4FA6E0' : '#E26D28';
+            rCtx.fillText(`${tp.bpm}`, tx + 3, 12);
           }
         }
 
@@ -1111,6 +1160,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     yToMidi,
     getMeterLevel,
     waveformPeaks,
+    referenceTracks,
     renderTick,
   ]);
 
@@ -1123,7 +1173,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     if (!isPlaying) return;
     let raf = 0;
     const loop = () => {
-      if (followPlayhead && !dragRef.current && !minimapDragRef.current) {
+      if (followPlayhead && !dragRef.current && !minimapDragRef.current && performance.now() >= manualScrollUntilRef.current) {
         const vp = viewportRef.current;
         const viewSpan = size.width / vp.pxPerSec;
         const cur = playheadRef.current;
@@ -1149,6 +1199,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
   useEffect(() => {
     if (isPlaying || !isHostPlaying || !followPlayhead) return;
     if (dragRef.current || minimapDragRef.current) return;
+    if (performance.now() < manualScrollUntilRef.current) return;
     const vp = viewportRef.current;
     const viewSpan = size.width / vp.pxPerSec;
     const maxScroll = Math.max(0, totalSec - viewSpan);
@@ -1163,19 +1214,58 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     }
   }, [isPlaying, isHostPlaying, followPlayhead, playheadSec, size.width, totalSec]);
 
-  // Wheel zoom & scroll
+  // Smooth anchored zoom helpers (anchor on playhead when visible, otherwise viewport center)
+  const zoomHorizontalBy = useCallback(
+    (factor: number) => {
+      const vp = viewportRef.current;
+      const playSec = playheadRef.current;
+      const viewSpan = size.width / Math.max(1, vp.pxPerSec);
+      const anchorSec = playSec >= vp.scrollXSec && playSec <= vp.scrollXSec + viewSpan ? playSec : vp.scrollXSec + viewSpan * 0.5;
+      const anchorX = (anchorSec - vp.scrollXSec) * vp.pxPerSec;
+      setViewport((prev) => {
+        const nextPx = clamp(prev.pxPerSec * factor, minPxPerSec, 720);
+        const nextScroll = clamp(anchorSec - anchorX / nextPx, 0, Math.max(0, totalSec - size.width / nextPx));
+        return { ...prev, pxPerSec: nextPx, scrollXSec: nextScroll };
+      });
+    },
+    [minPxPerSec, playheadRef, size.width, totalSec]
+  );
+
+  const zoomVerticalBy = useCallback((factor: number) => {
+    setViewport((prev) => ({
+      ...prev,
+      pxPerSemitone: clamp(prev.pxPerSemitone * factor, 9, 44),
+    }));
+  }, []);
+
+  const zoomToLoop = useCallback(() => {
+    if (loopEndSec <= loopStartSec + 0.2 || size.width <= 40) return;
+    const span = Math.max(0.5, loopEndSec - loopStartSec);
+    const nextPx = clamp((size.width * 0.92) / span, minPxPerSec, 720);
+    const padSec = (size.width / nextPx - span) * 0.5;
+    setViewport((prev) => ({
+      ...prev,
+      pxPerSec: nextPx,
+      scrollXSec: clamp(loopStartSec - Math.max(0, padSec), 0, Math.max(0, totalSec - size.width / nextPx)),
+    }));
+  }, [loopStartSec, loopEndSec, size.width, minPxPerSec, totalSec]);
+
+  // Wheel zoom & scroll (normalized across Windows mouse wheels & laptop trackpads)
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLElement>) => {
       e.preventDefault();
       const rect = stageRef.current?.getBoundingClientRect();
       if (!rect) return;
-      const localX = e.clientX - rect.left;
-      const localY = e.clientY - rect.top;
+      const localX = clamp(e.clientX - rect.left, 0, size.width);
+      const localY = clamp(e.clientY - rect.top, 0, size.height);
+      const deltaScale = e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? Math.max(200, size.height * 0.7) : 1;
+      const rawX = e.deltaX * deltaScale;
+      const rawY = e.deltaY * deltaScale;
 
       if (e.ctrlKey || e.metaKey) {
         // Horizontal zoom anchored at cursor
         const anchorSec = xToSec(localX);
-        const factor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
+        const factor = Math.pow(1.0022, -clamp(rawY, -320, 320));
         setViewport((prev) => {
           const nextPx = clamp(prev.pxPerSec * factor, minPxPerSec, 720);
           const nextScroll = clamp(anchorSec - localX / nextPx, 0, Math.max(0, totalSec - size.width / nextPx));
@@ -1184,7 +1274,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
       } else if (e.altKey) {
         // Vertical zoom anchored at cursor
         const anchorMidi = yToMidi(localY);
-        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+        const factor = Math.pow(1.002, -clamp(rawY, -320, 320));
         setViewport((prev) => {
           const nextPx = clamp(prev.pxPerSemitone * factor, 9, 44);
           const nextCenter = clamp(anchorMidi - (size.height / 2 - localY) / nextPx, MIN_PITCH_MIDI + 4, MAX_PITCH_MIDI - 4);
@@ -1192,12 +1282,13 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         });
       } else {
         // Scroll horizontally (Shift or deltaX) and vertically (deltaY)
+        manualScrollUntilRef.current = performance.now() + 2500;
         setViewport((prev) => {
-          const dx = e.shiftKey ? e.deltaY : e.deltaX;
-          const dy = e.shiftKey ? 0 : e.deltaY;
+          const dx = e.shiftKey ? rawY : rawX;
+          const dy = e.shiftKey ? 0 : rawY;
           const maxScroll = Math.max(0, totalSec - size.width / prev.pxPerSec);
-          const nextScroll = clamp(prev.scrollXSec + dx / prev.pxPerSec, 0, maxScroll);
-          const nextCenter = clamp(prev.centerMidi - dy / prev.pxPerSemitone, MIN_PITCH_MIDI + 4, MAX_PITCH_MIDI - 4);
+          const nextScroll = clamp(prev.scrollXSec + (dx * 1.15) / prev.pxPerSec, 0, maxScroll);
+          const nextCenter = clamp(prev.centerMidi - (dy * 0.65) / prev.pxPerSemitone, MIN_PITCH_MIDI + 4, MAX_PITCH_MIDI - 4);
           return { ...prev, scrollXSec: nextScroll, centerMidi: nextCenter };
         });
       }
@@ -1212,8 +1303,9 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
-    if (e.button === 1) {
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey && !hitTestNote(x, y))) {
       e.preventDefault();
+      manualScrollUntilRef.current = performance.now() + 3000;
       e.currentTarget.setPointerCapture(e.pointerId);
       dragRef.current = {
         kind: 'pan',
@@ -1484,7 +1576,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         const dSec = dx / viewport.pxPerSec;
         let nextStart = Math.max(0, snap.startSec + dSec);
         if (!fine && timeGrid !== 'free' && primarySnap) {
-          const snappedPrimary = snapSecToGrid(primarySnap.startSec + dSec, project.bpm, timeGrid, pxPerBeat);
+          const snappedPrimary = snapSecToGrid(primarySnap.startSec + dSec, project.bpm, timeGrid, pxPerBeat, beatPhaseSec);
           nextStart = Math.max(0, snap.startSec + (snappedPrimary - primarySnap.startSec));
         }
         if (n.id === drag.primaryId) hudText = `Початок: ${nextStart.toFixed(3)} с`;
@@ -1496,7 +1588,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         const origEnd = snap.startSec + snap.durationSec;
         let nextStart = clamp(snap.startSec + dSec, 0, origEnd - 0.06);
         if (!fine && timeGrid !== 'free') {
-          nextStart = clamp(snapSecToGrid(nextStart, project.bpm, timeGrid, pxPerBeat), 0, origEnd - 0.06);
+          nextStart = clamp(snapSecToGrid(nextStart, project.bpm, timeGrid, pxPerBeat, beatPhaseSec), 0, origEnd - 0.06);
         }
         const nextDur = origEnd - nextStart;
         if (n.id === drag.primaryId) hudText = `Тривалість: ${Math.round(nextDur * 1000)} мс`;
@@ -1507,7 +1599,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         const dSec = dx / viewport.pxPerSec;
         let nextEnd = Math.max(snap.startSec + 0.06, snap.startSec + snap.durationSec + dSec);
         if (!fine && timeGrid !== 'free') {
-          nextEnd = Math.max(snap.startSec + 0.06, snapSecToGrid(nextEnd, project.bpm, timeGrid, pxPerBeat));
+          nextEnd = Math.max(snap.startSec + 0.06, snapSecToGrid(nextEnd, project.bpm, timeGrid, pxPerBeat, beatPhaseSec));
         }
         const nextDur = nextEnd - snap.startSec;
         if (n.id === drag.primaryId) hudText = `Тривалість: ${Math.round(nextDur * 1000)} мс`;
@@ -1582,12 +1674,18 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
       if (activeTool === 'fade') return { ...n, fadeIn: 0, fadeOut: 0 };
       if (activeTool === 'attack-speed') return { ...n, attackSpeed: 1 };
       if (activeTool === 'time') {
-        const snapped = snapSecToGrid(n.startSec, project.bpm, timeGrid === 'free' ? '1/16' : timeGrid, pxPerBeat);
+        const snapped = snapSecToGrid(
+          n.startSec,
+          project.bpm,
+          timeGrid === 'free' ? '1/16' : timeGrid,
+          pxPerBeat,
+          beatPhaseSec
+        );
         return { ...n, startSec: snapped };
       }
       // Default (main / pitch): snap to exact nearest semitone / scale / chord
       const mode = pitchSnap === 'none' ? 'chromatic' : pitchSnap;
-      const chord = getChordAtBeat(project.chords, secToBeat(n.startSec + n.durationSec * 0.2, project.bpm));
+      const chord = getChordAtBeat(project.chords, secToBeat(n.startSec + n.durationSec * 0.2 - beatPhaseSec, project.bpm));
       const target = snapPitch(n.origPitch + n.pitchShift, mode, project.scale, chord);
       return { ...n, pitchShift: target - n.origPitch };
     });
@@ -1625,6 +1723,12 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
         rulerDragRef.current = 'loop-start';
       } else if (Math.abs(x - lx2) <= 8) {
         rulerDragRef.current = 'loop-end';
+      } else if (x > lx1 + 8 && x < lx2 - 8 && loopEndSec > loopStartSec + 0.2) {
+        rulerDragRef.current = 'loop-move';
+        loopDragMetaRef.current = {
+          grabOffsetSec: sec - loopStartSec,
+          loopLenSec: loopEndSec - loopStartSec,
+        };
       } else {
         onLoopChange(sec, Math.min(project.durationSec, sec + beatToSec(project.timeSigNum, project.bpm)));
         rulerDragRef.current = 'loop-end';
@@ -1644,15 +1748,22 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
     if (mode === 'scrub') {
       onSeek(sec);
     } else if (mode === 'loop-start') {
-      const snapped = e.altKey ? sec : snapSecToGrid(sec, project.bpm, '1/4');
-      onLoopChange(Math.min(snapped, loopEndSec - 0.5), loopEndSec);
+      const snapped = e.altKey ? sec : snapSecToGrid(sec, project.bpm, '1/4', 90, beatPhaseSec);
+      onLoopChange(clamp(snapped, 0, Math.max(0, loopEndSec - 0.25)), loopEndSec);
     } else if (mode === 'loop-end') {
-      const snapped = e.altKey ? sec : snapSecToGrid(sec, project.bpm, '1/4');
-      onLoopChange(loopStartSec, Math.max(snapped, loopStartSec + 0.5));
+      const snapped = e.altKey ? sec : snapSecToGrid(sec, project.bpm, '1/4', 90, beatPhaseSec);
+      onLoopChange(loopStartSec, clamp(snapped, loopStartSec + 0.25, project.durationSec));
+    } else if (mode === 'loop-move' && loopDragMetaRef.current) {
+      const { grabOffsetSec, loopLenSec } = loopDragMetaRef.current;
+      const rawStart = sec - grabOffsetSec;
+      const snappedStart = e.altKey ? rawStart : snapSecToGrid(rawStart, project.bpm, '1/4', 90, beatPhaseSec);
+      const nextStart = clamp(snappedStart, 0, Math.max(0, project.durationSec - loopLenSec));
+      onLoopChange(nextStart, nextStart + loopLenSec);
     }
   };
   const handleRulerPointerUp = () => {
     rulerDragRef.current = null;
+    loopDragMetaRef.current = null;
   };
 
   // Minimap interactions
@@ -1769,8 +1880,8 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
           {viewOptions.showChordTrack && (
             <div className="h-6 relative bg-[#D4D8DF] border-b border-[#B4BBC6] overflow-hidden">
               {project.chords.map((chord) => {
-                const x1 = secToX(beatToSec(chord.startBeat, project.bpm));
-                const x2 = secToX(beatToSec(chord.endBeat, project.bpm));
+                const x1 = secToX(beatPhaseSec + beatToSec(chord.startBeat, project.bpm));
+                const x2 = secToX(beatPhaseSec + beatToSec(chord.endBeat, project.bpm));
                 if (x2 < -10 || x1 > size.width + 10) return null;
                 const isEditing = editingChord?.chord.id === chord.id;
                 return (
@@ -1779,8 +1890,8 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
                     type="button"
                     onClick={() => {
                       // Also select notes inside this chord
-                      const cStart = beatToSec(chord.startBeat, project.bpm);
-                      const cEnd = beatToSec(chord.endBeat, project.bpm);
+                      const cStart = beatPhaseSec + beatToSec(chord.startBeat, project.bpm);
+                      const cEnd = beatPhaseSec + beatToSec(chord.endBeat, project.bpm);
                       const ids = new Set(
                         project.notes
                           .filter((n) => !n.isGhost && n.startSec + n.durationSec * 0.2 >= cStart && n.startSec < cEnd)
@@ -1915,6 +2026,7 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
             onPointerLeave={() => {
               if (!dragRef.current) setHoveredInfo(null);
             }}
+            onContextMenu={(e) => e.preventDefault()}
             onDoubleClick={handleCanvasDoubleClick}
           />
 
@@ -2052,41 +2164,54 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
               <ArrowRightToLine className="w-3.5 h-3.5" />
             </button>
           )}
+          <span className="text-[10px] font-mono text-[#7E8591] pl-0.5 pr-0.5 select-none" title="Горизонтальний масштаб (Ctrl + колесо)">
+            H
+          </span>
           <button
             type="button"
-            onClick={() =>
-              setViewport((prev) => {
-                const nextPx = clamp(prev.pxPerSec / 1.35, minPxPerSec, 720);
-                return {
-                  ...prev,
-                  pxPerSec: nextPx,
-                  scrollXSec: clamp(prev.scrollXSec, 0, Math.max(0, totalSec - size.width / nextPx)),
-                  pxPerSemitone: clamp(prev.pxPerSemitone - 1, 9, 44),
-                };
-              })
-            }
+            onClick={() => zoomHorizontalBy(1 / 1.35)}
             className="p-1 text-[#B4BAC4] hover:text-white hover:bg-[#32363D] rounded"
-            title="Зменшити масштаб"
+            title="Зменшити по часу (Ctrl + колесо)"
           >
             <Minus className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
-            onClick={() =>
-              setViewport((prev) => {
-                const nextPx = clamp(prev.pxPerSec * 1.35, minPxPerSec, 720);
-                return {
-                  ...prev,
-                  pxPerSec: nextPx,
-                  pxPerSemitone: clamp(prev.pxPerSemitone + 1, 9, 44),
-                };
-              })
-            }
+            onClick={() => zoomHorizontalBy(1.35)}
             className="p-1 text-[#B4BAC4] hover:text-white hover:bg-[#32363D] rounded"
-            title="Збільшити масштаб"
+            title="Збільшити по часу (Ctrl + колесо)"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
+          <span className="text-[10px] font-mono text-[#7E8591] pl-1 pr-0.5 border-l border-[#353941] ml-0.5 select-none" title="Вертикальний масштаб (Alt + колесо)">
+            V
+          </span>
+          <button
+            type="button"
+            onClick={() => zoomVerticalBy(1 / 1.2)}
+            className="p-1 text-[#B4BAC4] hover:text-white hover:bg-[#32363D] rounded"
+            title="Зменшити по висоті (Alt + колесо)"
+          >
+            <Minus className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => zoomVerticalBy(1.2)}
+            className="p-1 text-[#B4BAC4] hover:text-white hover:bg-[#32363D] rounded"
+            title="Збільшити по висоті (Alt + колесо)"
+          >
+            <Plus className="w-3 h-3" />
+          </button>
+          {loopEndSec > loopStartSec + 0.25 && (
+            <button
+              type="button"
+              onClick={zoomToLoop}
+              className="px-1.5 py-0.5 text-[10px] font-mono text-[#B4BAC4] hover:text-white hover:bg-[#32363D] rounded ml-0.5 border border-[#353941]"
+              title="Наблизити виділений цикл"
+            >
+              Цикл
+            </button>
+          )}
           <button
             type="button"
             onClick={() => fitToView(size.width, size.height, true)}

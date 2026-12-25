@@ -8,6 +8,10 @@ struct HostTransportSnapshot
     bool playing = false;
     double timeSec = 0.0;
     double bpm = 120.0;
+    int timeSigNum = 4;
+    int timeSigDen = 4;
+    bool hasTempo = false;
+    bool hasTimeSig = false;
 };
 
 struct TransferStateSnapshot
@@ -117,6 +121,10 @@ private:
     std::atomic<bool> hostPlaying { false };
     std::atomic<double> hostTimeSec { 0.0 };
     std::atomic<double> hostBpm { 120.0 };
+    std::atomic<int> hostTimeSigNum { 4 };
+    std::atomic<int> hostTimeSigDen { 4 };
+    std::atomic<bool> hostHasTempo { false };
+    std::atomic<bool> hostHasTimeSig { false };
     std::atomic<bool> standaloneBypass { false };
     std::atomic<double> activeTimelineOffsetSec { 0.0 };
     std::atomic<bool> activeAlignedToTimeline { true };

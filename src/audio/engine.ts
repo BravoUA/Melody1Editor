@@ -339,16 +339,17 @@ function scheduleMetronome(
   offsetSec: number,
   endSec: number,
   bpm: number,
-  timeSigNum: number
+  timeSigNum: number,
+  beatPhaseSec = 0
 ): ScheduledVoice[] {
   const beatSec = 60 / bpm;
-  const firstBeat = Math.ceil((offsetSec - 0.002) / beatSec);
-  const lastBeat = Math.floor((endSec + 0.002) / beatSec);
+  const firstBeat = Math.ceil((offsetSec - beatPhaseSec - 0.002) / beatSec);
+  const lastBeat = Math.floor((endSec - beatPhaseSec + 0.002) / beatSec);
   const voices: ScheduledVoice[] = [];
 
   for (let b = firstBeat; b <= lastBeat; b++) {
-    const sec = b * beatSec;
-    if (sec < offsetSec - 0.002) continue;
+    const sec = beatPhaseSec + b * beatSec;
+    if (sec < offsetSec - 0.002 || sec > endSec + 0.002) continue;
     const when = playStartCtxTime + (sec - offsetSec);
     const isDownbeat = ((b % timeSigNum) + timeSigNum) % timeSigNum === 0;
 
@@ -403,6 +404,18 @@ export class MelodyneAudioEngine {
   private playStartCtxTime = 0;
   private playOffsetSec = 0;
   private masterVolume = 0.85;
+  private loopTimer: number | null = null;
+  private loopConfig: {
+    project: ProjectState;
+    bypass: boolean;
+    metronome: boolean;
+    loopEnabled: boolean;
+    loopStartSec: number;
+    loopEndSec: number;
+    nativeHardwareLoop: boolean;
+    onLoopWrap?: (sec: number) => void;
+    onEnded?: () => void;
+  } | null = null;
 
   public ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -530,28 +543,80 @@ export class MelodyneAudioEngine {
     return rendered;
   }
 
-  public startPlayback(
-    project: ProjectState,
-    offsetSec: number,
-    opts: { bypass: boolean; metronome: boolean; loopEndSec?: number }
-  ): void {
-    this.stopPlayback();
+  public setLoopOptions(loopEnabled: boolean, loopStartSec: number, loopEndSec: number): void {
+    if (!this.loopConfig) return;
+    const maxDur = this.originalBuffer ? this.originalBuffer.duration : this.loopConfig.project.durationSec;
+    const safeStart = clamp(loopStartSec, 0, Math.max(0, maxDur - 0.05));
+    const safeEnd = clamp(loopEndSec, safeStart + 0.1, Math.max(safeStart + 0.1, maxDur));
+    this.loopConfig.loopEnabled = loopEnabled;
+    this.loopConfig.loopStartSec = safeStart;
+    this.loopConfig.loopEndSec = safeEnd;
+    if (this.loopConfig.nativeHardwareLoop && this.isPlaying) {
+      // Switch gracefully from hardware loop if loop boundaries or toggle changed mid-play
+      const now = this.getCurrentTimeSec();
+      this.startPlayback(this.loopConfig.project, now, {
+        bypass: this.loopConfig.bypass,
+        metronome: this.loopConfig.metronome,
+        loopEnabled,
+        loopStartSec: safeStart,
+        loopEndSec: safeEnd,
+        onLoopWrap: this.loopConfig.onLoopWrap,
+        onEnded: this.loopConfig.onEnded,
+      });
+    }
+  }
+
+  private clearLoopTimer(): void {
+    if (this.loopTimer !== null) {
+      window.clearInterval(this.loopTimer);
+      this.loopTimer = null;
+    }
+  }
+
+  private stopActiveVoicesOnly(): void {
+    for (const v of this.activeVoices) {
+      v.stop();
+    }
+    this.activeVoices = [];
+  }
+
+  private startPass(offsetSec: number): void {
+    const cfg = this.loopConfig;
+    if (!cfg) return;
     const ctx = this.ensureContext();
     if (!this.dryGain || !this.noiseBuffer || !this.realAudioBus) return;
 
-    const now = ctx.currentTime + 0.025;
-    this.playStartCtxTime = now;
-    this.playOffsetSec = Math.max(0, offsetSec);
-    this.isPlaying = true;
+    this.stopActiveVoicesOnly();
 
-    const endLimit = opts.loopEndSec ?? project.durationSec;
+    const maxTrackDur = this.originalBuffer
+      ? Math.max(this.originalBuffer.duration, cfg.project.durationSec)
+      : Math.max(0.2, cfg.project.durationSec);
+    const hasValidLoop = cfg.loopEnabled && cfg.loopEndSec > cfg.loopStartSec + 0.15;
+    const safeLoopStart = clamp(cfg.loopStartSec, 0, Math.max(0, maxTrackDur - 0.1));
+    const safeLoopEnd = hasValidLoop ? clamp(cfg.loopEndSec, safeLoopStart + 0.15, maxTrackDur) : maxTrackDur;
+    const endLimit = hasValidLoop ? safeLoopEnd : maxTrackDur;
+
+    let startOffset = clamp(offsetSec, 0, Math.max(0, endLimit));
+    if (hasValidLoop && startOffset >= safeLoopEnd - 0.02) {
+      startOffset = safeLoopStart;
+    }
+
+    const now = ctx.currentTime + 0.02;
+    this.playStartCtxTime = now;
+    this.playOffsetSec = startOffset;
+    this.isPlaying = true;
+    cfg.nativeHardwareLoop = false;
 
     if (this.originalBuffer) {
       const orig = this.originalBuffer;
-      const playDur = Math.max(0.02, Math.min(orig.duration, endLimit) - this.playOffsetSec);
-      const edited = opts.bypass ? [] : project.notes.filter((n) => isNoteEdited(n, project.globalHarmonicEq));
+      const edited = cfg.bypass ? [] : cfg.project.notes.filter((n) => isNoteEdited(n, cfg.project.globalHarmonicEq));
+      const canNativeLoop =
+        hasValidLoop &&
+        edited.length === 0 &&
+        !cfg.metronome &&
+        safeLoopEnd <= orig.duration + 0.005 &&
+        safeLoopStart < orig.duration - 0.05;
 
-      // Schedule base real-audio buffer (100% dry & bit-transparent outside edited regions)
       const src = ctx.createBufferSource();
       src.buffer = orig;
       const origGain = ctx.createGain();
@@ -561,13 +626,13 @@ export class MelodyneAudioEngine {
 
       if (edited.length === 0) {
         origGain.gain.setValueAtTime(1.0, now);
-      } else if (project.algorithm.startsWith('polyphonic')) {
+      } else if (cfg.project.algorithm.startsWith('polyphonic')) {
         const clusters = buildPolyClusters(
           edited,
-          project.globalHarmonicEq,
-          project.algorithm,
-          project.scale.referenceHz,
-          project.instrumentProfile
+          cfg.project.globalHarmonicEq,
+          cfg.project.algorithm,
+          cfg.project.scale.referenceHz,
+          cfg.project.instrumentProfile
         );
         const duckWindows: [number, number][] = clusters.map((c) => [c.startSec, c.endSec]);
         scheduleOriginalDucking(origGain.gain, duckWindows, SPLICE_XFADE_SEC, now, this.playOffsetSec);
@@ -576,7 +641,7 @@ export class MelodyneAudioEngine {
           if (c.endSec + SPLICE_XFADE_SEC <= this.playOffsetSec || c.startSec - SPLICE_XFADE_SEC >= endLimit) {
             continue;
           }
-          const rendered = this.getOrRenderPolyCluster(ctx, c, project);
+          const rendered = this.getOrRenderPolyCluster(ctx, c, cfg.project);
           this.scheduleBufferClip(ctx, this.realAudioBus, rendered.buffer, rendered.startSec, now, this.playOffsetSec, endLimit);
         }
       } else {
@@ -588,7 +653,7 @@ export class MelodyneAudioEngine {
           const clipStart = n.startSec - SPLICE_XFADE_SEC;
           const clipEnd = n.startSec + n.durationSec + SPLICE_XFADE_SEC;
           if (clipEnd <= this.playOffsetSec || clipStart >= endLimit) continue;
-          const slice = this.getOrRenderSlice(ctx, n, project);
+          const slice = this.getOrRenderSlice(ctx, n, cfg.project);
           this.scheduleBufferClip(
             ctx,
             this.realAudioBus,
@@ -605,7 +670,19 @@ export class MelodyneAudioEngine {
       origGain.connect(clickGuard);
       clickGuard.connect(this.realAudioBus);
       if (this.playOffsetSec < orig.duration - 0.005) {
-        src.start(now, this.playOffsetSec, playDur);
+        if (canNativeLoop) {
+          const hwLoopEnd = Math.min(orig.duration, safeLoopEnd);
+          const safeOffset = clamp(this.playOffsetSec, 0, Math.max(0, hwLoopEnd - 0.005));
+          src.loop = true;
+          src.loopStart = safeLoopStart;
+          src.loopEnd = hwLoopEnd;
+          this.playOffsetSec = safeOffset;
+          src.start(now, safeOffset);
+          cfg.nativeHardwareLoop = true;
+        } else {
+          const playDur = Math.max(0.02, Math.min(orig.duration, endLimit) - this.playOffsetSec);
+          src.start(now, this.playOffsetSec, playDur);
+        }
         this.activeVoices.push({
           stop: () => {
             try {
@@ -618,7 +695,7 @@ export class MelodyneAudioEngine {
       }
     } else {
       // Built-in synthetic demo sessions (no real audio file attached)
-      for (const note of project.notes) {
+      for (const note of cfg.project.notes) {
         const voice = scheduleSynthNoteOnContext(
           ctx,
           this.dryGain,
@@ -626,26 +703,88 @@ export class MelodyneAudioEngine {
           note,
           now,
           this.playOffsetSec,
-          project.scale.referenceHz,
-          project.globalHarmonicEq,
-          opts.bypass
+          cfg.project.scale.referenceHz,
+          cfg.project.globalHarmonicEq,
+          cfg.bypass
         );
         if (voice) this.activeVoices.push(voice);
       }
     }
 
-    if (opts.metronome && this.masterGain) {
+    if (cfg.metronome && this.masterGain) {
       const clicks = scheduleMetronome(
         ctx,
         this.masterGain,
         now,
         this.playOffsetSec,
         endLimit,
-        project.bpm,
-        project.timeSigNum
+        cfg.project.bpm,
+        cfg.project.timeSigNum,
+        cfg.project.beatPhaseSec ?? 0
       );
       this.activeVoices.push(...clicks);
     }
+  }
+
+  public startPlayback(
+    project: ProjectState,
+    offsetSec: number,
+    opts: {
+      bypass: boolean;
+      metronome: boolean;
+      loopEnabled?: boolean;
+      loopStartSec?: number;
+      loopEndSec?: number;
+      onLoopWrap?: (sec: number) => void;
+      onEnded?: () => void;
+    }
+  ): void {
+    this.stopPlayback();
+    const maxTrackDur = this.originalBuffer
+      ? Math.max(this.originalBuffer.duration, project.durationSec)
+      : Math.max(0.2, project.durationSec);
+    const loopStart = clamp(opts.loopStartSec ?? 0, 0, Math.max(0, maxTrackDur - 0.1));
+    const loopEnd = clamp(opts.loopEndSec ?? maxTrackDur, loopStart + 0.15, maxTrackDur);
+    this.loopConfig = {
+      project,
+      bypass: opts.bypass,
+      metronome: opts.metronome,
+      loopEnabled: Boolean(opts.loopEnabled),
+      loopStartSec: loopStart,
+      loopEndSec: loopEnd,
+      nativeHardwareLoop: false,
+      onLoopWrap: opts.onLoopWrap,
+      onEnded: opts.onEnded,
+    };
+    this.startPass(offsetSec);
+
+    this.loopTimer = window.setInterval(() => {
+      if (!this.isPlaying || !this.loopConfig || !this.ctx) return;
+      const cfg = this.loopConfig;
+      if (cfg.nativeHardwareLoop) {
+        const hwLen = Math.max(0.15, cfg.loopEndSec - cfg.loopStartSec);
+        const rawPos = this.playOffsetSec + (this.ctx.currentTime - this.playStartCtxTime);
+        if (rawPos >= cfg.loopEndSec) {
+          const wrapped = cfg.loopStartSec + ((rawPos - cfg.loopStartSec) % hwLen);
+          cfg.onLoopWrap?.(wrapped);
+        }
+        return;
+      }
+      const pos = this.getCurrentTimeSec();
+      const hasValidLoop = cfg.loopEnabled && cfg.loopEndSec > cfg.loopStartSec + 0.15;
+      const endPoint = hasValidLoop ? cfg.loopEndSec : maxTrackDur;
+      if (pos >= endPoint - 0.015) {
+        if (hasValidLoop) {
+          this.startPass(cfg.loopStartSec);
+          cfg.onLoopWrap?.(cfg.loopStartSec);
+        } else {
+          const onEnded = cfg.onEnded;
+          this.stopPlayback();
+          this.playOffsetSec = 0;
+          onEnded?.();
+        }
+      }
+    }, 20);
   }
 
   private scheduleBufferClip(
@@ -680,16 +819,23 @@ export class MelodyneAudioEngine {
   }
 
   public stopPlayback(): void {
+    this.clearLoopTimer();
     this.isPlaying = false;
-    for (const v of this.activeVoices) {
-      v.stop();
-    }
-    this.activeVoices = [];
+    this.stopActiveVoicesOnly();
+    this.loopConfig = null;
   }
 
   public getCurrentTimeSec(): number {
     if (!this.isPlaying || !this.ctx) return this.playOffsetSec;
-    return Math.max(0, this.playOffsetSec + (this.ctx.currentTime - this.playStartCtxTime));
+    const raw = Math.max(0, this.playOffsetSec + (this.ctx.currentTime - this.playStartCtxTime));
+    const cfg = this.loopConfig;
+    if (cfg?.nativeHardwareLoop && cfg.loopEnabled && cfg.loopEndSec > cfg.loopStartSec + 0.15) {
+      if (raw >= cfg.loopEndSec) {
+        const len = cfg.loopEndSec - cfg.loopStartSec;
+        return cfg.loopStartSec + ((raw - cfg.loopStartSec) % len);
+      }
+    }
+    return raw;
   }
 
   /**
@@ -820,34 +966,49 @@ export class MelodyneAudioEngine {
     bitDepth: 16 | 24,
     bypass: boolean,
     rangeStartSec: number,
-    rangeEndSec: number
+    rangeEndSec: number,
+    onProgress?: (progress: number) => void
   ): Promise<{ blob: Blob; startSec: number }> {
     const orig = this.originalBuffer;
     if (!orig) {
       throw new Error('No source audio loaded for range render');
     }
-    const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass, rangeStartSec, rangeEndSec);
+    const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass, rangeStartSec, rangeEndSec, onProgress);
     return { blob: new Blob([res.wavBuffer], { type: 'audio/wav' }), startSec: res.startSec };
   }
 
-  public async renderToWav(project: ProjectState, bitDepth: 16 | 24, sampleRate: number, bypass: boolean): Promise<Blob> {
+  public async renderToWav(
+    project: ProjectState,
+    bitDepth: 16 | 24,
+    sampleRate: number,
+    bypass: boolean,
+    onProgress?: (progress: number) => void
+  ): Promise<Blob> {
     if (this.originalBuffer) {
       const orig = this.originalBuffer;
       const needsResample = sampleRate > 0 && Math.abs(sampleRate - orig.sampleRate) > 1;
-      // Always render through the unified worker DSP pipeline (includes 8192 poly, True Envelope, HPSS & true-peak limiter)
-      const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass);
       if (!needsResample) {
+        const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass, undefined, undefined, onProgress);
         return new Blob([res.wavBuffer], { type: 'audio/wav' });
       }
-      const ctx = this.ensureContext();
-      const decoded = await ctx.decodeAudioData(res.wavBuffer.slice(0));
-      const numCh = Math.min(2, decoded.numberOfChannels);
-      const offline = new OfflineAudioContext(numCh, Math.ceil(decoded.duration * sampleRate), sampleRate);
+      // Transfer raw Float32 PCM directly from worker to avoid WAV encode -> decode memory doubling
+      const pcm = await dspWorkerClient.renderRangePcm(orig, project, bypass, undefined, undefined, (p) => {
+        onProgress?.(p * 0.9);
+      });
+      const numCh = Math.min(2, pcm.channels.length);
+      const len = pcm.channels[0]?.length ?? 1;
+      const srcBuf = this.ensureContext().createBuffer(numCh, len, pcm.sampleRate);
+      for (let c = 0; c < numCh; c++) {
+        srcBuf.getChannelData(c).set(pcm.channels[c]);
+      }
+      const targetLen = Math.max(1, Math.ceil((len / pcm.sampleRate) * sampleRate));
+      const offline = new OfflineAudioContext(numCh, targetLen, sampleRate);
       const s = offline.createBufferSource();
-      s.buffer = decoded;
+      s.buffer = srcBuf;
       s.connect(offline.destination);
       s.start(0);
       const resampled = await offline.startRendering();
+      onProgress?.(1);
       return encodeAudioBufferToWav(resampled, bitDepth);
     }
 

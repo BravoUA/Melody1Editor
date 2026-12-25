@@ -7,6 +7,8 @@ interface MacroPopoverProps {
   active: ActiveMacroId;
   selectedCount: number;
   totalCount: number;
+  visibleTrackCount?: number;
+  hasReferenceTrack?: boolean;
   onClose: () => void;
   onApplyPitch: (cfg: MacroPitchState) => void;
   onApplyTime: (cfg: MacroTimeState) => void;
@@ -23,6 +25,8 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
   active,
   selectedCount,
   totalCount,
+  visibleTrackCount = 1,
+  hasReferenceTrack = false,
   onClose,
   onApplyPitch,
   onApplyTime,
@@ -33,16 +37,21 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
     pitchDrift: 60,
     snapToScale: true,
     snapToChord: false,
+    musicalWeighting: true,
+    applyAllVisibleTracks: false,
   });
 
   const [time, setTime] = useState<MacroTimeState>({
     grid: '1/16',
     intensity: 75,
+    quantizeToRef: false,
+    applyAllVisibleTracks: false,
   });
 
   const [level, setLevel] = useState<MacroLevelState>({
     makeQuietLouder: 55,
     makeLoudQuieter: 45,
+    applyAllVisibleTracks: false,
   });
 
   useEffect(() => {
@@ -185,6 +194,26 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
             />
             <span>Прив’язати до акордового треку</span>
           </label>
+          <label className="flex items-center gap-2 text-[#C8CDD6] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(pitch.musicalWeighting)}
+              onChange={(e) => setPitch({ ...pitch, musicalWeighting: e.target.checked })}
+              className="accent-[#E26D28]"
+            />
+            <span>Музичний центр висоти</span>
+          </label>
+          {visibleTrackCount > 1 && (
+            <label className="flex items-center gap-2 text-[#F6A166] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(pitch.applyAllVisibleTracks)}
+                onChange={(e) => setPitch({ ...pitch, applyAllVisibleTracks: e.target.checked })}
+                className="accent-[#E26D28]"
+              />
+              <span>Для всіх видимих доріжок ({visibleTrackCount})</span>
+            </label>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -235,6 +264,28 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
               className="studio-slider w-full"
             />
           </label>
+          {hasReferenceTrack && (
+            <label className="flex items-center gap-2 text-[#8CD0FF] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(time.quantizeToRef)}
+                onChange={(e) => setTime({ ...time, quantizeToRef: e.target.checked })}
+                className="accent-[#E26D28]"
+              />
+              <span>Квантизувати за Ref-доріжкою</span>
+            </label>
+          )}
+          {visibleTrackCount > 1 && (
+            <label className="flex items-center gap-2 text-[#F6A166] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(time.applyAllVisibleTracks)}
+                onChange={(e) => setTime({ ...time, applyAllVisibleTracks: e.target.checked })}
+                className="accent-[#E26D28]"
+              />
+              <span>Для всіх видимих доріжок ({visibleTrackCount})</span>
+            </label>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -290,6 +341,17 @@ export const MacroPopover: React.FC<MacroPopoverProps> = ({
               className="studio-slider w-full"
             />
           </label>
+          {visibleTrackCount > 1 && (
+            <label className="flex items-center gap-2 text-[#F6A166] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(level.applyAllVisibleTracks)}
+                onChange={(e) => setLevel({ ...level, applyAllVisibleTracks: e.target.checked })}
+                className="accent-[#E26D28]"
+              />
+              <span>Для всіх видимих доріжок ({visibleTrackCount})</span>
+            </label>
+          )}
           <button
             type="button"
             onClick={() => {

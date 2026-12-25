@@ -5,6 +5,8 @@ import type {
   PitchSnapMode,
   ScaleConfig,
   ScaleId,
+  TemperamentId,
+  TempoPoint,
   TimeGridMode,
 } from '../types/melodyne';
 
@@ -29,7 +31,58 @@ export const SCALES: ScaleDefinition[] = [
   { id: 'pentatonic-minor', nameUk: 'Мінорна пентатоніка', shortUk: 'пент-', intervals: [0, 3, 5, 7, 10] },
   { id: 'blues', nameUk: 'Блюзова', shortUk: 'блюз', intervals: [0, 3, 5, 6, 7, 10] },
   { id: 'chromatic', nameUk: 'Хроматична', shortUk: 'хром', intervals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] },
+  { id: 'custom', nameUk: 'Власний лад', shortUk: 'власн', intervals: [0, 2, 4, 5, 7, 9, 11] },
 ];
+
+export interface TemperamentDefinition {
+  id: TemperamentId;
+  nameUk: string;
+  /** Cent offsets relative to 12-TET for each pitch class above scale.root (length 12). */
+  offsetsCents: readonly number[];
+}
+
+export const TEMPERAMENTS: TemperamentDefinition[] = [
+  { id: 'equal', nameUk: 'Рівномірна (12-TET)', offsetsCents: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  {
+    id: 'just-major',
+    nameUk: 'Чистий мажор (Just)',
+    offsetsCents: [0, 11.7, 3.9, 15.6, -13.7, -2.0, -9.8, 2.0, 13.7, -15.6, -3.9, -11.7],
+  },
+  {
+    id: 'just-minor',
+    nameUk: 'Чистий мінор (Just)',
+    offsetsCents: [0, 11.7, 3.9, 15.6, -13.7, -2.0, -9.8, 2.0, 13.7, -15.6, 17.6, -11.7],
+  },
+  {
+    id: 'pythagorean',
+    nameUk: 'Піфагорів стрій',
+    offsetsCents: [0, -9.8, 3.9, -5.9, 7.8, -2.0, -11.7, 2.0, -7.8, 5.9, -3.9, 9.8],
+  },
+  {
+    id: 'meantone',
+    nameUk: 'Середньотоновий (1/4)',
+    offsetsCents: [0, -24.0, -6.8, 10.3, -13.7, 3.4, -20.5, -3.4, -27.4, -10.3, 6.8, -17.1],
+  },
+  {
+    id: 'werckmeister3',
+    nameUk: 'Веркмайстер III',
+    offsetsCents: [0, -9.8, -7.8, -5.9, -9.8, -2.0, -11.7, -3.9, -7.8, -11.7, -3.9, -7.8],
+  },
+];
+
+export function getTemperamentOffsetCents(midi: number, scale: ScaleConfig): number {
+  const id = scale.temperament ?? 'equal';
+  if (id === 'equal') return 0;
+  const tpl = TEMPERAMENTS.find((t) => t.id === id);
+  if (!tpl) return 0;
+  const rel = ((Math.round(midi) - scale.root) % 12 + 12) % 12;
+  return tpl.offsetsCents[rel] ?? 0;
+}
+
+export function midiToHzWithScale(midi: number, scale: ScaleConfig): number {
+  const offset = getTemperamentOffsetCents(midi, scale) / 100;
+  return midiToHz(midi + offset, scale.referenceHz);
+}
 
 export const CHORD_TEMPLATES: { quality: ChordQuality; suffix: string; intervals: number[] }[] = [
   { quality: 'maj', suffix: '', intervals: [0, 4, 7] },
@@ -88,24 +141,31 @@ export function getScaleDef(scaleId: ScaleId): ScaleDefinition {
   return SCALES.find((s) => s.id === scaleId) ?? SCALES[0];
 }
 
+export function getScaleIntervals(scale: ScaleConfig): number[] {
+  if (scale.scaleId === 'custom' && scale.customIntervals && scale.customIntervals.length > 0) {
+    return scale.customIntervals;
+  }
+  return getScaleDef(scale.scaleId).intervals;
+}
+
 export function formatScaleLabel(scale: ScaleConfig): string {
   return `${NOTE_NAMES_SHARP[scale.root]} ${getScaleDef(scale.scaleId).shortUk}`;
 }
 
 export function isMidiInScale(midi: number, scale: ScaleConfig): boolean {
-  const def = getScaleDef(scale.scaleId);
+  const intervals = getScaleIntervals(scale);
   const pc = ((Math.round(midi) - scale.root) % 12 + 12) % 12;
-  return def.intervals.includes(pc);
+  return intervals.includes(pc);
 }
 
 export function snapMidiToScale(midi: number, scale: ScaleConfig): number {
-  const def = getScaleDef(scale.scaleId);
+  const intervals = getScaleIntervals(scale);
   let best = Math.round(midi);
   let bestDist = Infinity;
   const base = Math.floor(midi);
   for (let m = base - 12; m <= base + 12; m++) {
     const pc = ((m - scale.root) % 12 + 12) % 12;
-    if (def.intervals.includes(pc)) {
+    if (intervals.includes(pc)) {
       const dist = Math.abs(m - midi);
       if (dist < bestDist) {
         bestDist = dist;
@@ -113,7 +173,8 @@ export function snapMidiToScale(midi: number, scale: ScaleConfig): number {
       }
     }
   }
-  return best;
+  const tempOffset = getTemperamentOffsetCents(best, scale) / 100;
+  return best + tempOffset;
 }
 
 export function snapMidiToChord(midi: number, chord: ChordEvent | undefined): number {
@@ -164,6 +225,52 @@ export function beatToSec(beat: number, bpm: number): number {
   return (beat * 60) / bpm;
 }
 
+export function getBpmAtSec(sec: number, baseBpm: number, tempoMap?: TempoPoint[]): number {
+  if (!tempoMap || tempoMap.length === 0) return baseBpm;
+  const sorted = [...tempoMap].sort((a, b) => a.sec - b.sec);
+  if (sec <= sorted[0].sec) return sorted[0].bpm;
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const cur = sorted[i];
+    const next = sorted[i + 1];
+    if (sec >= cur.sec && sec < next.sec) {
+      if (cur.curve === 'linear' && next.sec > cur.sec) {
+        const t = (sec - cur.sec) / (next.sec - cur.sec);
+        return cur.bpm + (next.bpm - cur.bpm) * t;
+      }
+      return cur.bpm;
+    }
+  }
+  return sorted[sorted.length - 1].bpm;
+}
+
+export function secToBeatWithMap(sec: number, baseBpm: number, tempoMap?: TempoPoint[], beatPhaseSec = 0): number {
+  const rel = sec - beatPhaseSec;
+  if (!tempoMap || tempoMap.length === 0) return (rel * baseBpm) / 60;
+  if (rel <= 0) return (rel * tempoMap[0].bpm) / 60;
+  const sorted = [...tempoMap].sort((a, b) => a.sec - b.sec);
+  let beats = 0;
+  let prevSec = 0;
+  let prevBpm = sorted[0].sec <= 0 ? sorted[0].bpm : baseBpm;
+  let prevCurve: 'step' | 'linear' = sorted[0].sec <= 0 ? sorted[0].curve : 'step';
+
+  for (const pt of sorted) {
+    if (pt.sec <= 0) continue;
+    const segEnd = Math.min(sec, pt.sec);
+    if (segEnd > prevSec) {
+      const avgBpm = prevCurve === 'linear' ? (prevBpm + pt.bpm) * 0.5 : prevBpm;
+      beats += ((segEnd - prevSec) * avgBpm) / 60;
+      prevSec = segEnd;
+    }
+    if (sec <= pt.sec) return beats;
+    prevBpm = pt.bpm;
+    prevCurve = pt.curve;
+  }
+  if (sec > prevSec) {
+    beats += ((sec - prevSec) * prevBpm) / 60;
+  }
+  return beats;
+}
+
 export function gridToBeats(grid: TimeGridMode, pxPerBeat = 90): number {
   switch (grid) {
     case 'free':
@@ -192,16 +299,22 @@ export function gridToBeats(grid: TimeGridMode, pxPerBeat = 90): number {
   }
 }
 
-export function snapSecToGrid(sec: number, bpm: number, grid: TimeGridMode, pxPerBeat = 90): number {
+export function snapSecToGrid(
+  sec: number,
+  bpm: number,
+  grid: TimeGridMode,
+  pxPerBeat = 90,
+  beatPhaseSec = 0
+): number {
   const stepBeats = gridToBeats(grid, pxPerBeat);
   if (stepBeats <= 0) return Math.max(0, sec);
-  const beat = secToBeat(sec, bpm);
+  const beat = secToBeat(sec - beatPhaseSec, bpm);
   const snappedBeat = Math.round(beat / stepBeats) * stepBeats;
-  return Math.max(0, beatToSec(snappedBeat, bpm));
+  return Math.max(0, beatPhaseSec + beatToSec(snappedBeat, bpm));
 }
 
-export function formatBarsBeats(sec: number, bpm: number, timeSigNum: number): string {
-  const totalBeats = Math.max(0, secToBeat(sec, bpm));
+export function formatBarsBeats(sec: number, bpm: number, timeSigNum: number, beatPhaseSec = 0): string {
+  const totalBeats = Math.max(0, secToBeat(sec - beatPhaseSec, bpm));
   const bar = Math.floor(totalBeats / timeSigNum) + 1;
   const beatInBar = Math.floor(totalBeats % timeSigNum) + 1;
   const ticks = Math.floor((totalBeats - Math.floor(totalBeats)) * 960);
@@ -230,20 +343,21 @@ export function detectChordsFromNotes(
   notes: NoteBlob[],
   bpm: number,
   durationSec: number,
-  timeSigNum: number
+  timeSigNum: number,
+  beatPhaseSec = 0
 ): ChordEvent[] {
   const active = notes.filter((n) => !n.isGhost && !n.muted).sort((a, b) => a.startSec - b.startSec);
   if (active.length === 0) return [];
 
-  const totalBeats = Math.ceil(secToBeat(durationSec, bpm) / timeSigNum) * timeSigNum;
+  const totalBeats = Math.ceil(secToBeat(Math.max(0, durationSec - beatPhaseSec), bpm) / timeSigNum) * timeSigNum;
   const stepBeats = timeSigNum; // 1 bar per chord analysis window
   const raw: ChordEvent[] = [];
   let cursor = 0;
 
   for (let startBeat = 0; startBeat < totalBeats; startBeat += stepBeats) {
     const endBeat = Math.min(totalBeats, startBeat + stepBeats);
-    const wStart = beatToSec(startBeat, bpm);
-    const wEnd = beatToSec(endBeat, bpm);
+    const wStart = beatPhaseSec + beatToSec(startBeat, bpm);
+    const wEnd = beatPhaseSec + beatToSec(endBeat, bpm);
 
     while (cursor < active.length && active[cursor].startSec + active[cursor].durationSec <= wStart - 0.5) {
       cursor++;
@@ -378,11 +492,48 @@ export function detectKeyFromNotes(notes: NoteBlob[], referenceHz = 440): ScaleC
 }
 
 /**
+ * Extracts a custom scale directly from the actual pitch classes present in the audio.
+ */
+export function extractScaleFromNotes(
+  notes: NoteBlob[],
+  referenceHz = 440,
+  temperament: TemperamentId = 'equal'
+): ScaleConfig {
+  const active = notes.filter((n) => !n.isGhost && !n.muted);
+  if (active.length === 0) {
+    return { root: 0, scaleId: 'custom', referenceHz, customIntervals: [0, 2, 4, 5, 7, 9, 11], temperament };
+  }
+  const detected = detectKeyFromNotes(active, referenceHz);
+  const chroma = new Array<number>(12).fill(0);
+  let total = 0;
+  for (const n of active) {
+    const pc = ((Math.round(n.origPitch + n.pitchShift) % 12) + 12) % 12;
+    const w = Math.max(0.05, n.durationSec) * Math.max(0.1, n.energy);
+    chroma[pc] += w;
+    total += w;
+  }
+  const intervals: number[] = [0];
+  for (let i = 1; i < 12; i++) {
+    const pc = (detected.root + i) % 12;
+    if (chroma[pc] >= total * 0.035) {
+      intervals.push(i);
+    }
+  }
+  return {
+    root: detected.root,
+    scaleId: 'custom',
+    referenceHz,
+    customIntervals: intervals.length >= 2 ? intervals : [0, 2, 4, 5, 7, 9, 11],
+    temperament,
+  };
+}
+
+/**
  * Re-harmonizes active notes overlapping a chord to its nearest chord tones.
  */
-export function adaptNotesToChord(notes: NoteBlob[], chord: ChordEvent, bpm: number): NoteBlob[] {
-  const cStart = beatToSec(chord.startBeat, bpm);
-  const cEnd = beatToSec(chord.endBeat, bpm);
+export function adaptNotesToChord(notes: NoteBlob[], chord: ChordEvent, bpm: number, beatPhaseSec = 0): NoteBlob[] {
+  const cStart = beatPhaseSec + beatToSec(chord.startBeat, bpm);
+  const cEnd = beatPhaseSec + beatToSec(chord.endBeat, bpm);
   return notes.map((note) => {
     if (note.isGhost || note.muted) return note;
     const mid = note.startSec + note.durationSec * 0.35;

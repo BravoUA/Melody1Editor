@@ -54,12 +54,30 @@ export type ScaleId =
   | 'pentatonic-major'
   | 'pentatonic-minor'
   | 'blues'
-  | 'chromatic';
+  | 'chromatic'
+  | 'custom';
+
+export type TemperamentId =
+  | 'equal'
+  | 'just-major'
+  | 'just-minor'
+  | 'pythagorean'
+  | 'meantone'
+  | 'werckmeister3';
 
 export interface ScaleConfig {
   root: number; // 0 = C .. 11 = B
   scaleId: ScaleId;
   referenceHz: number; // default 440
+  customIntervals?: number[];
+  temperament?: TemperamentId;
+}
+
+export interface TempoPoint {
+  id: string;
+  sec: number;
+  bpm: number;
+  curve: 'step' | 'linear';
 }
 
 export interface ChordEvent {
@@ -190,6 +208,8 @@ export interface ProjectState {
   bpm: number;
   timeSigNum: number;
   timeSigDen: number;
+  beatPhaseSec?: number;
+  tempoMap?: TempoPoint[];
   durationSec: number;
   sampleRate: number;
   scale: ScaleConfig;
@@ -199,19 +219,36 @@ export interface ProjectState {
   detectionThreshold: number; // 0.1..0.9 for Note Assignment Mode
 }
 
+export interface TrackItem {
+  id: string;
+  color: string;
+  visible: boolean;
+  muted: boolean;
+  solo: boolean;
+  isReference: boolean;
+  project: ProjectState;
+  buffer: AudioBuffer | null;
+  peaks: Float32Array | null;
+}
+
 export interface MacroPitchState {
   pitchCenter: number; // 0..100 %
   pitchDrift: number; // 0..100 %
   snapToScale: boolean;
   snapToChord: boolean;
+  musicalWeighting?: boolean;
+  applyAllVisibleTracks?: boolean;
 }
 
 export interface MacroTimeState {
   grid: Exclude<TimeGridMode, 'free' | 'auto'>;
   intensity: number; // 0..100 %
+  quantizeToRef?: boolean;
+  applyAllVisibleTracks?: boolean;
 }
 
 export interface MacroLevelState {
   makeQuietLouder: number; // 0..100 %
   makeLoudQuieter: number; // 0..100 %
+  applyAllVisibleTracks?: boolean;
 }

@@ -97,7 +97,8 @@ export function encodeNotesToMidi(
   bpm: number,
   timeSigNum: number,
   timeSigDen: number,
-  trackName: string
+  trackName: string,
+  beatPhaseSec = 0
 ): Blob {
   const ppq = 480;
   const active = notes.filter((n) => !n.isGhost && !n.muted);
@@ -131,7 +132,7 @@ export function encodeNotesToMidi(
     data: [0xff, 0x58, 0x04, timeSigNum || 4, denPow, 24, 8],
   });
 
-  const secToTick = (sec: number) => Math.max(0, Math.round(((sec * bpm) / 60) * ppq));
+  const secToTick = (sec: number) => Math.max(0, Math.round((((sec - beatPhaseSec) * bpm) / 60) * ppq));
 
   for (const note of active) {
     const midi = clamp(Math.round(note.origPitch + note.pitchShift), 0, 127);

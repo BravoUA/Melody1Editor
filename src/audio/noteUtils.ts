@@ -47,6 +47,47 @@ export function evaluateNotePitch(note: NoteBlob, u: number): number {
 }
 
 /**
+ * Melodyne 5-style musically weighted pitch center:
+ * Weights voiced frames by energy^1.5 and local pitch stability so brief
+ * attack scoops, release falls, and vibrato swings don't skew perceived intonation.
+ */
+export function computeMusicallyWeightedPitch(note: NoteBlob): number {
+  const steps = Math.max(8, Math.min(32, note.driftCurve.length || 12));
+  let weightedSum = 0;
+  let totalWeight = 0;
+  const pitches = new Float32Array(steps);
+  const envs = new Float32Array(steps);
+
+  for (let i = 0; i < steps; i++) {
+    const u = i / (steps - 1);
+    pitches[i] = evaluateNotePitch(note, u);
+    envs[i] = Math.max(0, sampleArrayLinear(note.envelope, u));
+  }
+
+  for (let i = 0; i < steps; i++) {
+    const u = i / (steps - 1);
+    // Down-weight opening 12% and closing 12% where scoops/falls typically live
+    const edgeWeight = u < 0.12 ? 0.35 + (u / 0.12) * 0.65 : u > 0.88 ? 0.35 + ((1 - u) / 0.12) * 0.65 : 1;
+    const prev = pitches[Math.max(0, i - 1)];
+    const next = pitches[Math.min(steps - 1, i + 1)];
+    const slope = Math.abs(next - prev);
+    const stability = 1 / (1 + slope * 14);
+    const sib = sampleArrayLinear(note.sibilanceMask, u);
+    const voiced = Math.max(0.05, 1 - sib * 0.9);
+    const w = Math.pow(envs[i], 1.5) * edgeWeight * stability * voiced;
+    if (w > 1e-4) {
+      weightedSum += pitches[i] * w;
+      totalWeight += w;
+    }
+  }
+
+  if (totalWeight <= 1e-4) {
+    return note.origPitch + note.pitchShift;
+  }
+  return weightedSum / totalWeight;
+}
+
+/**
  * Evaluates the effective visual/audio envelope amplitude at normalized time u in [0..1],
  * factoring in fadeIn, fadeOut, and attackSpeed.
  */

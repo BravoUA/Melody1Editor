@@ -58,6 +58,8 @@ class DspWorkerClient {
   private sourceId = 0;
   private syncedSourceId = 0;
 
+  private activeRenderToken = 0;
+
   private ensureWorker(): Worker | null {
     if (this.workerDisabled || typeof Worker === 'undefined') return null;
     if (this.worker) return this.worker;
@@ -76,6 +78,8 @@ class DspWorkerClient {
           job.resolve(msg.result);
         } else if (msg.type === 'renderDone') {
           job.resolve({ wavBuffer: msg.wavBuffer, startSec: msg.startSec });
+        } else if (msg.type === 'renderPcmDone') {
+          job.resolve({ channels: msg.channels, sampleRate: msg.sampleRate, startSec: msg.startSec });
         } else {
           job.reject(new Error(msg.message));
         }
@@ -195,8 +199,10 @@ class DspWorkerClient {
     bitDepth: 16 | 24,
     bypass: boolean,
     rangeStartSec?: number,
-    rangeEndSec?: number
+    rangeEndSec?: number,
+    onProgress?: (progress: number) => void
   ): Promise<{ wavBuffer: ArrayBuffer; startSec: number }> {
+    const token = ++this.activeRenderToken;
     this.setSource(original);
     const worker = this.ensureWorker();
     if (worker) {
@@ -205,19 +211,30 @@ class DspWorkerClient {
         const id = this.nextId++;
         const sourceId = this.sourceId;
         return await new Promise<{ wavBuffer: ArrayBuffer; startSec: number }>((resolve, reject) => {
-          const timer = globalThis.setTimeout(() => {
-            if (this.jobs.delete(id)) {
-              this.disableWorker('Worker render timeout');
-              reject(new Error('Worker render timeout'));
-            }
-          }, 6000);
+          let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+          const resetWatchdog = () => {
+            if (timer !== undefined) globalThis.clearTimeout(timer);
+            timer = globalThis.setTimeout(() => {
+              if (this.jobs.delete(id)) {
+                this.disableWorker('Worker render timeout');
+                reject(new Error('Worker render timeout'));
+              }
+            }, 15000);
+          };
+          resetWatchdog();
           this.jobs.set(id, {
+            onProgress: (value: number) => {
+              resetWatchdog();
+              if (token === this.activeRenderToken) {
+                onProgress?.(value);
+              }
+            },
             resolve: (v: unknown) => {
-              globalThis.clearTimeout(timer);
+              if (timer !== undefined) globalThis.clearTimeout(timer);
               resolve(v as { wavBuffer: ArrayBuffer; startSec: number });
             },
             reject: (err: Error) => {
-              globalThis.clearTimeout(timer);
+              if (timer !== undefined) globalThis.clearTimeout(timer);
               reject(err);
             },
           });
@@ -230,6 +247,7 @@ class DspWorkerClient {
             bypass,
             rangeStartSec,
             rangeEndSec,
+            rawPcm: false,
           };
           worker.postMessage(msg);
         });
@@ -237,9 +255,77 @@ class DspWorkerClient {
         // Fall through to safe main-thread render
       }
     }
-    const rendered = renderMixRangeRaw(original, project, bypass, rangeStartSec, rangeEndSec);
+    const rendered = renderMixRangeRaw(original, project, bypass, rangeStartSec, rangeEndSec, (value) => {
+      if (token === this.activeRenderToken) onProgress?.(value);
+    });
     const wavBuffer = encodePcmChannelsToWavBuffer(rendered.channels, rendered.sampleRate, bitDepth);
     return { wavBuffer, startSec: rendered.startSec };
+  }
+
+  public async renderRangePcm(
+    original: AudioBuffer,
+    project: ProjectState,
+    bypass: boolean,
+    rangeStartSec?: number,
+    rangeEndSec?: number,
+    onProgress?: (progress: number) => void
+  ): Promise<{ channels: Float32Array[]; sampleRate: number; startSec: number }> {
+    const token = ++this.activeRenderToken;
+    this.setSource(original);
+    const worker = this.ensureWorker();
+    if (worker) {
+      try {
+        this.syncSourceToWorker(worker);
+        const id = this.nextId++;
+        const sourceId = this.sourceId;
+        return await new Promise<{ channels: Float32Array[]; sampleRate: number; startSec: number }>((resolve, reject) => {
+          let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+          const resetWatchdog = () => {
+            if (timer !== undefined) globalThis.clearTimeout(timer);
+            timer = globalThis.setTimeout(() => {
+              if (this.jobs.delete(id)) {
+                this.disableWorker('Worker render timeout');
+                reject(new Error('Worker render timeout'));
+              }
+            }, 15000);
+          };
+          resetWatchdog();
+          this.jobs.set(id, {
+            onProgress: (value: number) => {
+              resetWatchdog();
+              if (token === this.activeRenderToken) {
+                onProgress?.(value);
+              }
+            },
+            resolve: (v: unknown) => {
+              if (timer !== undefined) globalThis.clearTimeout(timer);
+              resolve(v as { channels: Float32Array[]; sampleRate: number; startSec: number });
+            },
+            reject: (err: Error) => {
+              if (timer !== undefined) globalThis.clearTimeout(timer);
+              reject(err);
+            },
+          });
+          const msg: DspWorkerRequest = {
+            type: 'renderRange',
+            id,
+            sourceId,
+            project,
+            bitDepth: 24,
+            bypass,
+            rangeStartSec,
+            rangeEndSec,
+            rawPcm: true,
+          };
+          worker.postMessage(msg);
+        });
+      } catch {
+        // Fall through to safe main-thread render
+      }
+    }
+    return renderMixRangeRaw(original, project, bypass, rangeStartSec, rangeEndSec, (value) => {
+      if (token === this.activeRenderToken) onProgress?.(value);
+    });
   }
 }
 

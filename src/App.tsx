@@ -5,6 +5,7 @@ import {
   Clock,
   Download,
   FolderOpen,
+  Layers,
   Mic,
   Pause,
   Play,
@@ -30,9 +31,11 @@ import type {
   ProjectState,
   ScaleConfig,
   SubToolId,
+  TempoPoint,
   TimeDisplayMode,
   TimeGridMode,
   ToolGroupId,
+  TrackItem,
   ViewOptions,
 } from './types/melodyne';
 import { buildDemoProject, DEMO_TRACKS } from './audio/demoTracks';
@@ -74,12 +77,14 @@ import {
   snapPitch,
   snapSecToGrid,
 } from './audio/musicTheory';
-import { clamp, cloneNotes, lerp, resetNoteEdits } from './audio/noteUtils';
+import { clamp, cloneNotes, computeMusicallyWeightedPitch, lerp, resetNoteEdits } from './audio/noteUtils';
 import { ExportModal } from './components/ExportModal';
 import { InspectorPanel } from './components/InspectorPanel';
 import { type ActiveMacroId, MacroPopover } from './components/MacroPopover';
 import { NoteEditorStage } from './components/NoteEditorStage';
+import { TempoMapPopover } from './components/TempoMapPopover';
 import { renderSubToolIcon } from './components/ToolIcons';
+import { TracksPanel } from './components/TracksPanel';
 
 interface ToolGroupDef {
   id: ToolGroupId;
@@ -153,6 +158,36 @@ type OpenMenuId = 'file' | 'edit' | 'algorithm' | 'view' | null;
 
 const MAX_HISTORY = 45;
 
+const TRACK_COLORS = ['#E26D28', '#4FA6E0', '#62C082', '#C586F2', '#E6B44C', '#E06C75'];
+
+function quantizeNotesToRef(
+  notes: NoteBlob[],
+  refNotes: NoteBlob[],
+  amount: number,
+  targetIds?: Set<string>
+): NoteBlob[] {
+  const onsets = refNotes
+    .filter((n) => !n.isGhost && !n.muted)
+    .map((n) => n.startSec)
+    .sort((a, b) => a - b);
+  if (onsets.length === 0) return notes;
+
+  return notes.map((n) => {
+    if (n.isGhost || (targetIds && targetIds.size > 0 && !targetIds.has(n.id))) return n;
+    let best = n.startSec;
+    let bestDist = 0.5;
+    for (const onset of onsets) {
+      const dist = Math.abs(onset - n.startSec);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = onset;
+      }
+      if (onset - n.startSec > bestDist) break;
+    }
+    return bestDist < 0.5 ? { ...n, startSec: lerp(n.startSec, best, amount) } : n;
+  });
+}
+
 function createEmptyDawProject(): ProjectState {
   return {
     name: 'Очікування аудіо з DAW',
@@ -201,6 +236,23 @@ export default function App() {
   const [openMenu, setOpenMenu] = useState<OpenMenuId>(null);
   const [activeMacro, setActiveMacro] = useState<ActiveMacroId>(null);
   const [showExport, setShowExport] = useState(false);
+  const [showTracksPanel, setShowTracksPanel] = useState(false);
+  const [showTempoMap, setShowTempoMap] = useState(false);
+  const [tracks, setTracks] = useState<TrackItem[]>(() => [
+    {
+      id: 'track-1',
+      color: TRACK_COLORS[0],
+      visible: true,
+      muted: false,
+      solo: false,
+      isReference: false,
+      project,
+      buffer: null,
+      peaks: null,
+    },
+  ]);
+  const [activeTrackId, setActiveTrackId] = useState('track-1');
+  const demoCycleRef = useRef(0);
 
   const [pitchSnap, setPitchSnap] = useState<PitchSnapMode>('chromatic');
   const [timeGrid, setTimeGrid] = useState<TimeGridMode>('auto');
@@ -238,6 +290,7 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; ms: number } | null>(null);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const trackAudioInputRef = useRef<HTMLInputElement | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
   const lcdRef = useRef<HTMLButtonElement | null>(null);
 
@@ -259,6 +312,7 @@ export default function App() {
         setOpenMenu(null);
         setOpenToolMenu(null);
         setActiveMacro(null);
+        setShowTempoMap(false);
       }
     };
     window.addEventListener('mousedown', onDown);
@@ -278,30 +332,66 @@ export default function App() {
   }, []);
 
   const startPlaybackAt = useCallback(
-    (sec: number, proj = project, isBypass = bypass, isMetro = metronome) => {
-      const clamped = clamp(sec, 0, Math.max(0.1, proj.durationSec - 0.02));
-      playheadRef.current = clamped;
-      setPlayheadSec(clamped);
-      engineRef.current?.startPlayback(proj, clamped, {
+    (
+      sec: number,
+      proj = project,
+      isBypass = bypass,
+      isMetro = metronome,
+      loopOn = loopEnabled,
+      lStart = loopStartSec,
+      lEnd = loopEndSec
+    ) => {
+      const hasValidLoop = loopOn && lEnd > lStart + 0.15;
+      const clampedLoopStart = clamp(lStart, 0, Math.max(0, proj.durationSec - 0.1));
+      const clampedLoopEnd = hasValidLoop ? clamp(lEnd, clampedLoopStart + 0.15, proj.durationSec) : proj.durationSec;
+      let startSec = clamp(sec, 0, Math.max(0.05, proj.durationSec - 0.02));
+      if (hasValidLoop && startSec >= clampedLoopEnd - 0.02) {
+        startSec = clampedLoopStart;
+      }
+      playheadRef.current = startSec;
+      setPlayheadSec(startSec);
+      engineRef.current?.startPlayback(proj, startSec, {
         bypass: isBypass,
         metronome: isMetro,
-        loopEndSec: loopEnabled && loopEndSec > loopStartSec ? loopEndSec : proj.durationSec,
+        loopEnabled: loopOn,
+        loopStartSec: clampedLoopStart,
+        loopEndSec: clampedLoopEnd,
+        onLoopWrap: (wrappedSec) => {
+          playheadRef.current = wrappedSec;
+        },
+        onEnded: () => {
+          playheadRef.current = 0;
+          setPlayheadSec(0);
+          setIsPlaying(false);
+        },
       });
       setIsPlaying(true);
     },
     [project, bypass, metronome, loopEnabled, loopStartSec, loopEndSec]
   );
 
+  // Keep engine loop settings in sync live when toggled or resized during playback
+  useEffect(() => {
+    if (!isPlaying) return;
+    engineRef.current?.setLoopOptions(loopEnabled, loopStartSec, loopEndSec);
+  }, [isPlaying, loopEnabled, loopStartSec, loopEndSec]);
+
   const togglePlay = useCallback(() => {
     if (isPlaying) {
       stopPlayback(false);
     } else {
-      const start = playheadRef.current >= project.durationSec - 0.05 ? 0 : playheadRef.current;
+      const hasValidLoop = loopEnabled && loopEndSec > loopStartSec + 0.15;
+      const start =
+        hasValidLoop && (playheadRef.current >= loopEndSec - 0.04 || playheadRef.current < 0)
+          ? loopStartSec
+          : playheadRef.current >= project.durationSec - 0.05
+            ? 0
+            : playheadRef.current;
       startPlaybackAt(start);
     }
-  }, [isPlaying, stopPlayback, project.durationSec, startPlaybackAt]);
+  }, [isPlaying, stopPlayback, project.durationSec, loopEnabled, loopStartSec, loopEndSec, startPlaybackAt]);
 
-  // Keep playheadRef & LCD readout updated smoothly while playing, handle looping
+  // Keep playheadRef & LCD readout updated smoothly while playing (audio looping is handled in AudioEngine)
   useEffect(() => {
     if (!isPlaying) return;
     let raf = 0;
@@ -309,31 +399,18 @@ export default function App() {
       const engine = engineRef.current;
       if (!engine) return;
       const now = engine.getCurrentTimeSec();
-      const endPoint = loopEnabled && loopEndSec > loopStartSec + 0.2 ? loopEndSec : project.durationSec;
-
-      if (now >= endPoint) {
-        if (loopEnabled && loopEndSec > loopStartSec + 0.2) {
-          startPlaybackAt(loopStartSec);
-          return;
-        }
-        stopPlayback(false);
-        playheadRef.current = 0;
-        setPlayheadSec(0);
-        return;
-      }
-
       playheadRef.current = now;
       if (lcdRef.current) {
         lcdRef.current.textContent =
           timeDisplay === 'bars'
-            ? formatBarsBeats(now, project.bpm, project.timeSigNum)
+            ? formatBarsBeats(now, project.bpm, project.timeSigNum, project.beatPhaseSec ?? 0)
             : formatTimecode(now);
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, loopEnabled, loopStartSec, loopEndSec, project.durationSec, project.bpm, project.timeSigNum, timeDisplay, startPlaybackAt, stopPlayback]);
+  }, [isPlaying, project.bpm, project.timeSigNum, project.beatPhaseSec, timeDisplay]);
 
   // Re-sync live playback when notes or bypass/metronome/EQ change mid-play
   const resyncIfPlaying = useCallback(
@@ -355,7 +432,7 @@ export default function App() {
         }
         const nextChords =
           pushHistory && prev.algorithm !== 'percussive'
-            ? detectChordsFromNotes(nextNotes, prev.bpm, prev.durationSec, prev.timeSigNum)
+            ? detectChordsFromNotes(nextNotes, prev.bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0)
             : prev.chords;
         const nextProj = { ...prev, notes: nextNotes, chords: nextChords };
         if (pushHistory) resyncIfPlaying(nextProj);
@@ -386,7 +463,7 @@ export default function App() {
           notes: nextNotes,
           chords:
             pushHistory && prev.algorithm !== 'percussive'
-              ? detectChordsFromNotes(nextNotes, prev.bpm, prev.durationSec, prev.timeSigNum)
+              ? detectChordsFromNotes(nextNotes, prev.bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0)
               : prev.chords,
         };
         if (pushHistory) resyncIfPlaying(nextProj);
@@ -407,7 +484,7 @@ export default function App() {
           notes: nextNotes,
           chords:
             prev.algorithm !== 'percussive'
-              ? detectChordsFromNotes(nextNotes, prev.bpm, prev.durationSec, prev.timeSigNum)
+              ? detectChordsFromNotes(nextNotes, prev.bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0)
               : prev.chords,
         };
         resyncIfPlaying(nextProj);
@@ -428,7 +505,7 @@ export default function App() {
           notes: last,
           chords:
             prev.algorithm !== 'percussive'
-              ? detectChordsFromNotes(last, prev.bpm, prev.durationSec, prev.timeSigNum)
+              ? detectChordsFromNotes(last, prev.bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0)
               : prev.chords,
         };
         resyncIfPlaying(nextProj);
@@ -449,7 +526,7 @@ export default function App() {
           notes: next,
           chords:
             prev.algorithm !== 'percussive'
-              ? detectChordsFromNotes(next, prev.bpm, prev.durationSec, prev.timeSigNum)
+              ? detectChordsFromNotes(next, prev.bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0)
               : prev.chords,
         };
         resyncIfPlaying(nextProj);
@@ -473,6 +550,245 @@ export default function App() {
   const forceRestoreSyncRef = useRef(false);
   const syncingDawRef = useRef(false);
   const pendingAutoSyncRef = useRef(false);
+
+  // Keep active track snapshot synced with live editor state
+  useEffect(() => {
+    setTracks((prev) => {
+      const idx = prev.findIndex((t) => t.id === activeTrackId);
+      if (idx === -1) return prev;
+      const cur = prev[idx];
+      const buf = engineRef.current?.getOriginalBuffer() ?? cur.buffer;
+      if (cur.project === project && cur.peaks === waveformPeaks && cur.buffer === buf) {
+        return prev;
+      }
+      const next = [...prev];
+      next[idx] = { ...cur, project, peaks: waveformPeaks, buffer: buf };
+      return next;
+    });
+  }, [project, waveformPeaks, activeTrackId]);
+
+  const referenceTrack = useMemo(
+    () => tracks.find((t) => t.isReference && t.id !== activeTrackId) ?? null,
+    [tracks, activeTrackId]
+  );
+
+  const visibleTrackCount = useMemo(
+    () => tracks.filter((t) => t.visible || t.id === activeTrackId).length,
+    [tracks, activeTrackId]
+  );
+
+  const referenceTracksOverlay = useMemo(
+    () =>
+      tracks
+        .filter((t) => t.visible && t.id !== activeTrackId)
+        .map((t) => ({
+          id: t.id,
+          name: t.project.name,
+          color: t.color,
+          notes: t.project.notes,
+          isReference: t.isReference,
+        })),
+    [tracks, activeTrackId]
+  );
+
+  const switchTrack = useCallback(
+    (id: string) => {
+      if (id === activeTrackId) return;
+      const target = tracks.find((t) => t.id === id);
+      if (!target) return;
+      const curBuf = engineRef.current?.getOriginalBuffer() ?? null;
+      setTracks((prev) =>
+        prev.map((t) =>
+          t.id === activeTrackId ? { ...t, project, peaks: waveformPeaks, buffer: curBuf } : t
+        )
+      );
+      stopPlayback(false);
+      engineRef.current?.setOriginalBuffer(target.buffer);
+      setWaveformPeaks(target.peaks);
+      setActiveTrackId(id);
+      setProject(target.project);
+      setSelectedIds(new Set());
+      setHistory([]);
+      setFuture([]);
+      setLoopStartSec(0);
+      setLoopEndSec(target.project.durationSec);
+      playheadRef.current = Math.min(playheadRef.current, Math.max(0, target.project.durationSec - 0.05));
+      setPlayheadSec(playheadRef.current);
+    },
+    [activeTrackId, tracks, project, waveformPeaks, stopPlayback]
+  );
+
+  const addDemoTrack = useCallback(() => {
+    const ids: DemoTrackId[] = ['vocal-lead', 'poly-guitar', 'vocal-harmony', 'poly-piano'];
+    let picked = ids[demoCycleRef.current % ids.length];
+    demoCycleRef.current += 1;
+    if (picked === project.sourceId) {
+      picked = ids[demoCycleRef.current % ids.length];
+      demoCycleRef.current += 1;
+    }
+    const demo = buildDemoProject(picked);
+    const newId = `track-${Date.now().toString(36)}`;
+    const color = TRACK_COLORS[tracks.length % TRACK_COLORS.length];
+    const curBuf = engineRef.current?.getOriginalBuffer() ?? null;
+    const newTrack: TrackItem = {
+      id: newId,
+      color,
+      visible: true,
+      muted: false,
+      solo: false,
+      isReference: false,
+      project: demo,
+      buffer: null,
+      peaks: null,
+    };
+    setTracks((prev) => [
+      ...prev.map((t) =>
+        t.id === activeTrackId ? { ...t, project, peaks: waveformPeaks, buffer: curBuf } : t
+      ),
+      newTrack,
+    ]);
+    stopPlayback(true);
+    engineRef.current?.setOriginalBuffer(null);
+    setWaveformPeaks(null);
+    setActiveTrackId(newId);
+    setProject(demo);
+    setSelectedIds(new Set());
+    setHistory([]);
+    setFuture([]);
+    setLoopStartSec(0);
+    setLoopEndSec(demo.durationSec);
+    setShowTracksPanel(true);
+    showToast(`Додано доріжку: ${demo.name}`);
+  }, [activeTrackId, project, tracks.length, waveformPeaks, stopPlayback, showToast]);
+
+  const handleAddAudioTrackFile = useCallback(
+    async (file: File) => {
+      stopPlayback(false);
+      setAnalysisProgress({ label: 'Декодування аудіодоріжки…', value: 0.05 });
+      try {
+        const buffer = await engineRef.current!.decodeFile(file);
+        const result = await dspWorkerClient.analyze(
+          buffer,
+          'auto',
+          project.scale.referenceHz,
+          (p) => {
+            setAnalysisProgress((prev) => (prev ? { ...prev, value: p } : null));
+          },
+          'auto'
+        );
+        const peaks = computeMinimapPeaks(buffer, 960);
+        const newId = `track-${Date.now().toString(36)}`;
+        const color = TRACK_COLORS[tracks.length % TRACK_COLORS.length];
+        const nextProj: ProjectState = {
+          name: file.name.replace(/\.[^.]+$/, ''),
+          sourceId: 'uploaded',
+          algorithm: result.algorithm,
+          instrumentProfile: 'auto',
+          bpm: result.bpm,
+          timeSigNum: result.timeSigNum ?? 4,
+          timeSigDen: result.timeSigNum === 6 ? 8 : 4,
+          beatPhaseSec: result.beatPhaseSec ?? 0,
+          durationSec: result.durationSec,
+          sampleRate: result.sampleRate,
+          scale: result.scale,
+          notes: result.notes,
+          chords: result.chords,
+          globalHarmonicEq: new Array(16).fill(1),
+          detectionThreshold: 0.25,
+        };
+        const curBuf = engineRef.current?.getOriginalBuffer() ?? null;
+        const newTrack: TrackItem = {
+          id: newId,
+          color,
+          visible: true,
+          muted: false,
+          solo: false,
+          isReference: false,
+          project: nextProj,
+          buffer,
+          peaks,
+        };
+        setTracks((prev) => [
+          ...prev.map((t) =>
+            t.id === activeTrackId ? { ...t, project, peaks: waveformPeaks, buffer: curBuf } : t
+          ),
+          newTrack,
+        ]);
+        engineRef.current?.setOriginalBuffer(buffer);
+        setWaveformPeaks(peaks);
+        setActiveTrackId(newId);
+        setProject(nextProj);
+        setSelectedIds(new Set());
+        setHistory([]);
+        setFuture([]);
+        setLoopStartSec(0);
+        setLoopEndSec(nextProj.durationSec);
+        setShowTracksPanel(true);
+        showToast(`Додано аудіодоріжку: ${nextProj.name} (${result.notes.filter((n) => !n.isGhost).length} нот)`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Не вдалося додати аудіодоріжку.');
+      } finally {
+        setAnalysisProgress(null);
+      }
+    },
+    [activeTrackId, project, tracks.length, waveformPeaks, stopPlayback, showToast]
+  );
+
+  const toggleTrackVisible = useCallback((id: string) => {
+    setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, visible: !t.visible } : t)));
+  }, []);
+
+  const toggleTrackMuted = useCallback((id: string) => {
+    setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, muted: !t.muted } : t)));
+  }, []);
+
+  const toggleTrackSolo = useCallback((id: string) => {
+    setTracks((prev) => prev.map((t) => (t.id === id ? { ...t, solo: !t.solo } : t)));
+  }, []);
+
+  const setTrackReference = useCallback((id: string) => {
+    setTracks((prev) =>
+      prev.map((t) => ({
+        ...t,
+        isReference: t.id === id ? !t.isReference : false,
+      }))
+    );
+  }, []);
+
+  const deleteTrack = useCallback(
+    (id: string) => {
+      if (tracks.length <= 1) return;
+      const remaining = tracks.filter((t) => t.id !== id);
+      if (id === activeTrackId) {
+        const nextActive = remaining[0];
+        stopPlayback(false);
+        engineRef.current?.setOriginalBuffer(nextActive.buffer);
+        setWaveformPeaks(nextActive.peaks);
+        setActiveTrackId(nextActive.id);
+        setProject(nextActive.project);
+        setSelectedIds(new Set());
+        setHistory([]);
+        setFuture([]);
+        setLoopStartSec(0);
+        setLoopEndSec(nextActive.project.durationSec);
+      }
+      setTracks(remaining);
+      showToast('Доріжку видалено');
+    },
+    [tracks, activeTrackId, stopPlayback, showToast]
+  );
+
+  const handleQuantizeToRef = useCallback(() => {
+    if (!referenceTrack) return;
+    const next = quantizeNotesToRef(
+      project.notes,
+      referenceTrack.project.notes,
+      1,
+      selectedIds.size > 0 ? selectedIds : undefined
+    );
+    commitNotes(next, true);
+    showToast(`Квантизовано за референсом «${referenceTrack.project.name}»`);
+  }, [referenceTrack, project.notes, selectedIds, commitNotes, showToast]);
 
   const snapshotSyncedProject = useCallback((proj: ProjectState, durSec: number) => {
     const map = new Map<string, { key: string; startSec: number; endSec: number }>();
@@ -567,6 +883,7 @@ export default function App() {
           bpm: result.bpm,
           timeSigNum: result.timeSigNum ?? 4,
           timeSigDen: result.timeSigNum === 6 ? 8 : 4,
+          beatPhaseSec: result.beatPhaseSec ?? 0,
           durationSec: result.durationSec,
           sampleRate: result.sampleRate,
           scale: result.scale,
@@ -656,7 +973,7 @@ export default function App() {
             chords:
               nextAlgo === 'percussive'
                 ? []
-                : detectChordsFromNotes(prev.notes, prev.bpm, prev.durationSec, prev.timeSigNum),
+                : detectChordsFromNotes(prev.notes, prev.bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0),
           };
           resyncIfPlaying(nextProj);
           return nextProj;
@@ -683,7 +1000,7 @@ export default function App() {
             chords:
               algo === 'percussive'
                 ? []
-                : detectChordsFromNotes(prev.notes, prev.bpm, prev.durationSec, prev.timeSigNum),
+                : detectChordsFromNotes(prev.notes, prev.bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0),
           };
           resyncIfPlaying(nextProj);
           return nextProj;
@@ -746,64 +1063,128 @@ export default function App() {
     return () => clearInterval(t);
   }, [isRecording]);
 
-  // Note macros (Melodyne 5 signature automation)
+  // Note macros (Melodyne 5 signature automation, incl. musical pitch weighting & track-transcending mode)
+  const applyPitchToProject = useCallback((proj: ProjectState, cfg: MacroPitchState, targetIds?: Set<string>): ProjectState => {
+    const useAll = !targetIds || targetIds.size === 0;
+    const nextNotes = proj.notes.map((n) => {
+      if (n.isGhost || (!useAll && !targetIds.has(n.id))) return n;
+      const cur = cfg.musicalWeighting ? computeMusicallyWeightedPitch(n) : n.origPitch + n.pitchShift;
+      let target = Math.round(cur);
+      if (cfg.snapToChord) {
+        const chord = getChordAtBeat(proj.chords, secToBeat(n.startSec + n.durationSec * 0.2, proj.bpm));
+        target = snapMidiToChord(cur, chord);
+      } else if (cfg.snapToScale) {
+        target = snapMidiToScale(cur, proj.scale);
+      }
+      const blended = lerp(cur, target, cfg.pitchCenter / 100);
+      const nextDrift = n.driftScale * (1 - cfg.pitchDrift / 100);
+      return { ...n, pitchShift: blended - n.origPitch, driftScale: nextDrift };
+    });
+    const nextChords =
+      proj.algorithm !== 'percussive'
+        ? detectChordsFromNotes(nextNotes, proj.bpm, proj.durationSec, proj.timeSigNum, proj.beatPhaseSec ?? 0)
+        : proj.chords;
+    return { ...proj, notes: nextNotes, chords: nextChords };
+  }, []);
+
   const applyMacroPitch = useCallback(
     (cfg: MacroPitchState) => {
-      const useAll = selectedIds.size === 0;
-      const next = project.notes.map((n) => {
-        if (n.isGhost || (!useAll && !selectedIds.has(n.id))) return n;
-        const cur = n.origPitch + n.pitchShift;
-        let target = Math.round(cur);
-        if (cfg.snapToChord) {
-          const chord = getChordAtBeat(project.chords, secToBeat(n.startSec + n.durationSec * 0.2, project.bpm));
-          target = snapMidiToChord(cur, chord);
-        } else if (cfg.snapToScale) {
-          target = snapMidiToScale(cur, project.scale);
-        }
-        const blended = lerp(cur, target, cfg.pitchCenter / 100);
-        const nextDrift = n.driftScale * (1 - cfg.pitchDrift / 100);
-        return { ...n, pitchShift: blended - n.origPitch, driftScale: nextDrift };
-      });
-      commitNotes(next, true);
-      showToast('Корекцію висоти застосовано');
+      const targetIds = selectedIds.size > 0 ? selectedIds : undefined;
+      const nextActive = applyPitchToProject(project, cfg, targetIds);
+      commitNotes(nextActive.notes, true);
+      if (cfg.applyAllVisibleTracks && visibleTrackCount > 1) {
+        setTracks((prev) =>
+          prev.map((t) => {
+            if (t.id === activeTrackId) return { ...t, project: nextActive };
+            if (!t.visible) return t;
+            return { ...t, project: applyPitchToProject(t.project, cfg) };
+          })
+        );
+        showToast(`Корекцію висоти застосовано до ${visibleTrackCount} доріжок`);
+      } else {
+        showToast(cfg.musicalWeighting ? 'Корекцію висоти застосовано (музичний центр)' : 'Корекцію висоти застосовано');
+      }
     },
-    [project.notes, project.chords, project.bpm, project.scale, selectedIds, commitNotes, showToast]
+    [project, selectedIds, activeTrackId, visibleTrackCount, applyPitchToProject, commitNotes, showToast]
   );
 
   const applyMacroTime = useCallback(
     (cfg: MacroTimeState) => {
-      const useAll = selectedIds.size === 0;
       const amount = cfg.intensity / 100;
-      const next = project.notes.map((n) => {
-        if (n.isGhost || (!useAll && !selectedIds.has(n.id))) return n;
-        const snapped = snapSecToGrid(n.startSec, project.bpm, cfg.grid);
-        return { ...n, startSec: lerp(n.startSec, snapped, amount) };
-      });
-      commitNotes(next, true);
-      showToast(`Квантизовано до сітки ${cfg.grid}`);
+      const useRef = Boolean(cfg.quantizeToRef && referenceTrack);
+      const applyToNotes = (proj: ProjectState, ids?: Set<string>): NoteBlob[] => {
+        if (useRef && referenceTrack) {
+          return quantizeNotesToRef(proj.notes, referenceTrack.project.notes, amount, ids);
+        }
+        const useAll = !ids || ids.size === 0;
+        return proj.notes.map((n) => {
+          if (n.isGhost || (!useAll && !ids.has(n.id))) return n;
+          const snapped = snapSecToGrid(n.startSec, proj.bpm, cfg.grid, 90, proj.beatPhaseSec ?? 0);
+          return { ...n, startSec: lerp(n.startSec, snapped, amount) };
+        });
+      };
+
+      const targetIds = selectedIds.size > 0 ? selectedIds : undefined;
+      const nextNotes = applyToNotes(project, targetIds);
+      commitNotes(nextNotes, true);
+      if (cfg.applyAllVisibleTracks && visibleTrackCount > 1) {
+        setTracks((prev) =>
+          prev.map((t) => {
+            if (t.id === activeTrackId || !t.visible) return t;
+            if (useRef && t.id === referenceTrack?.id) return t;
+            return { ...t, project: { ...t.project, notes: applyToNotes(t.project) } };
+          })
+        );
+        showToast(
+          useRef
+            ? `Квантизовано за Ref для видимих доріжок`
+            : `Квантизовано до сітки ${cfg.grid} (${visibleTrackCount} доріж.)`
+        );
+      } else {
+        showToast(
+          useRef && referenceTrack
+            ? `Квантизовано за «${referenceTrack.project.name}»`
+            : `Квантизовано до сітки ${cfg.grid}`
+        );
+      }
     },
-    [project.notes, project.bpm, selectedIds, commitNotes, showToast]
+    [project, selectedIds, activeTrackId, visibleTrackCount, referenceTrack, commitNotes, showToast]
   );
+
+  const applyLevelToNotes = useCallback((notes: NoteBlob[], cfg: MacroLevelState, targetIds?: Set<string>): NoteBlob[] => {
+    const useAll = !targetIds || targetIds.size === 0;
+    const targets = notes.filter((n) => !n.isGhost && (useAll || targetIds.has(n.id)));
+    if (targets.length === 0) return notes;
+    const avgEnergy = targets.reduce((s, n) => s + n.energy, 0) / targets.length;
+    return notes.map((n) => {
+      if (n.isGhost || (!useAll && !targetIds.has(n.id))) return n;
+      const ratio = avgEnergy / Math.max(0.08, n.energy);
+      const diffDb = 20 * Math.log10(ratio);
+      const factor = diffDb > 0 ? cfg.makeQuietLouder / 100 : cfg.makeLoudQuieter / 100;
+      const nextDb = clamp(n.gainDb + diffDb * factor * 0.85, -18, 12);
+      return { ...n, gainDb: nextDb };
+    });
+  }, []);
 
   const applyMacroLevel = useCallback(
     (cfg: MacroLevelState) => {
-      const useAll = selectedIds.size === 0;
-      const targets = project.notes.filter((n) => !n.isGhost && (useAll || selectedIds.has(n.id)));
-      if (targets.length === 0) return;
-      const avgEnergy = targets.reduce((s, n) => s + n.energy, 0) / targets.length;
-
-      const next = project.notes.map((n) => {
-        if (n.isGhost || (!useAll && !selectedIds.has(n.id))) return n;
-        const ratio = avgEnergy / Math.max(0.08, n.energy);
-        const diffDb = 20 * Math.log10(ratio);
-        const factor = diffDb > 0 ? cfg.makeQuietLouder / 100 : cfg.makeLoudQuieter / 100;
-        const nextDb = clamp(n.gainDb + diffDb * factor * 0.85, -18, 12);
-        return { ...n, gainDb: nextDb };
-      });
+      const targetIds = selectedIds.size > 0 ? selectedIds : undefined;
+      const next = applyLevelToNotes(project.notes, cfg, targetIds);
+      if (next === project.notes) return;
       commitNotes(next, true);
-      showToast('Гучність нот вирівняно');
+      if (cfg.applyAllVisibleTracks && visibleTrackCount > 1) {
+        setTracks((prev) =>
+          prev.map((t) => {
+            if (t.id === activeTrackId || !t.visible) return t;
+            return { ...t, project: { ...t.project, notes: applyLevelToNotes(t.project.notes, cfg) } };
+          })
+        );
+        showToast(`Гучність нот вирівняно для ${visibleTrackCount} доріжок`);
+      } else {
+        showToast('Гучність нот вирівняно');
+      }
     },
-    [project.notes, selectedIds, commitNotes, showToast]
+    [project.notes, selectedIds, activeTrackId, visibleTrackCount, applyLevelToNotes, commitNotes, showToast]
   );
 
   // Chord edit / re-harmonize
@@ -1031,35 +1412,72 @@ export default function App() {
         let res: Awaited<ReturnType<typeof sendJuceRenderedAudioChunked>>;
 
         if (canPatch && dirty) {
-          const patched = await engine.renderRangeToWav(project, 16, false, dirty.minSec, dirty.maxSec);
+          const patched = await engine.renderRangeToWav(
+            project,
+            16,
+            false,
+            dirty.minSec,
+            dirty.maxSec,
+            silent
+              ? undefined
+              : (p) =>
+                  setAnalysisProgress({
+                    label: `Рендеринг фрагмента (${Math.round(p * 100)}%)…`,
+                    value: p * 0.25,
+                  })
+          );
           if (!silent) {
-            setAnalysisProgress({ label: 'Оновлення фрагмента в DAW…', value: 0.14 });
+            setAnalysisProgress({ label: 'Оновлення фрагмента в DAW…', value: 0.25 });
           }
           res = await sendJuceRenderedAudioChunked(
             patched.blob,
             projectJson,
             silent
               ? undefined
-              : (p) => setAnalysisProgress({ label: 'Оновлення фрагмента в DAW…', value: 0.14 + p * 0.86 }),
+              : (p) => setAnalysisProgress({ label: 'Оновлення фрагмента в DAW…', value: 0.25 + p * 0.75 }),
             { mode: 'patch', patchStartSec: patched.startSec, forceProbe: !silent }
           );
           if (!res.ok && res.error?.includes('no_base')) {
             hasBaseSyncedRef.current = false;
-            const wavBlob = await engine.renderToWav(project, 16, project.sampleRate || 48000, false);
+            const wavBlob = await engine.renderToWav(
+              project,
+              16,
+              project.sampleRate || 48000,
+              false,
+              silent
+                ? undefined
+                : (p) =>
+                    setAnalysisProgress({
+                      label: `Рендеринг аудіо (${Math.round(p * 100)}%)…`,
+                      value: p * 0.3,
+                    })
+            );
             res = await sendJuceRenderedAudioChunked(
               wavBlob,
               projectJson,
               silent
                 ? undefined
-                : (p) => setAnalysisProgress({ label: 'Передача аудіо в DAW…', value: 0.12 + p * 0.88 }),
+                : (p) => setAnalysisProgress({ label: 'Передача аудіо в DAW…', value: 0.3 + p * 0.7 }),
               { mode: 'full', forceProbe: !silent }
             );
           }
         } else {
-          const wavBlob = await engine.renderToWav(project, 16, project.sampleRate || 48000, false);
+          const wavBlob = await engine.renderToWav(
+            project,
+            16,
+            project.sampleRate || 48000,
+            false,
+            silent
+              ? undefined
+              : (p) =>
+                  setAnalysisProgress({
+                    label: `Рендеринг аудіо для DAW (${Math.round(p * 100)}%)…`,
+                    value: p * 0.3,
+                  })
+          );
           if (!silent) {
             const mb = (wavBlob.size / (1024 * 1024)).toFixed(1);
-            setAnalysisProgress({ label: `Передача аудіо в DAW (${mb} МБ)…`, value: 0.1 });
+            setAnalysisProgress({ label: `Передача аудіо в DAW (${mb} МБ)…`, value: 0.3 });
           }
           res = await sendJuceRenderedAudioChunked(
             wavBlob,
@@ -1068,7 +1486,7 @@ export default function App() {
               ? undefined
               : (p) => {
                   const mb = (wavBlob.size / (1024 * 1024)).toFixed(1);
-                  setAnalysisProgress({ label: `Передача аудіо в DAW (${mb} МБ)…`, value: 0.1 + p * 0.9 });
+                  setAnalysisProgress({ label: `Передача аудіо в DAW (${mb} МБ)…`, value: 0.3 + p * 0.7 });
                 },
             { mode: 'full', forceProbe: !silent }
           );
@@ -1158,6 +1576,8 @@ export default function App() {
     snapshotSyncedProject,
     bpm: project.bpm,
     timeSigNum: project.timeSigNum,
+    timeSigDen: project.timeSigDen,
+    beatPhaseSec: project.beatPhaseSec ?? 0,
     isPlaying,
     timeDisplay,
     showToast,
@@ -1167,6 +1587,8 @@ export default function App() {
     snapshotSyncedProject,
     bpm: project.bpm,
     timeSigNum: project.timeSigNum,
+    timeSigDen: project.timeSigDen,
+    beatPhaseSec: project.beatPhaseSec ?? 0,
     isPlaying,
     timeDisplay,
     showToast,
@@ -1264,13 +1686,47 @@ export default function App() {
           if (lcdRef.current) {
             lcdRef.current.textContent =
               s.timeDisplay === 'bars'
-                ? formatBarsBeats(localTime, snap.bpm || s.bpm, s.timeSigNum)
+                ? formatBarsBeats(localTime, snap.bpm || s.bpm, snap.timeSigNum || s.timeSigNum, s.beatPhaseSec)
                 : formatTimecode(localTime);
           }
           if (Math.abs(localTime - lastHostPlayheadRef.current) > (snap.playing ? 0.08 : 0.02)) {
             lastHostPlayheadRef.current = localTime;
             setPlayheadSec(localTime);
           }
+        }
+
+        // Gently sync DAW host tempo & time signature whenever host provides valid values
+        const nextHostBpm = snap.hasHostTempo && snap.bpm >= 40 && snap.bpm <= 240 ? Math.round(snap.bpm) : null;
+        const nextHostNum =
+          snap.hasHostTimeSig && snap.timeSigNum && snap.timeSigNum >= 1 && snap.timeSigNum <= 16
+            ? snap.timeSigNum
+            : null;
+        const nextHostDen =
+          snap.hasHostTimeSig && snap.timeSigDen && snap.timeSigDen >= 1 && snap.timeSigDen <= 16
+            ? snap.timeSigDen
+            : null;
+        if (
+          (nextHostBpm !== null && Math.abs(nextHostBpm - s.bpm) >= 1) ||
+          (nextHostNum !== null && nextHostNum !== s.timeSigNum) ||
+          (nextHostDen !== null && nextHostDen !== s.timeSigDen)
+        ) {
+          skipNextAutoSyncRef.current = true;
+          setProject((prev) => {
+            const bpm = nextHostBpm ?? prev.bpm;
+            const num = nextHostNum ?? prev.timeSigNum;
+            const den = nextHostDen ?? prev.timeSigDen;
+            if (bpm === prev.bpm && num === prev.timeSigNum && den === prev.timeSigDen) return prev;
+            return {
+              ...prev,
+              bpm,
+              timeSigNum: num,
+              timeSigDen: den,
+              chords:
+                prev.algorithm === 'percussive'
+                  ? []
+                  : detectChordsFromNotes(prev.notes, bpm, prev.durationSec, num, prev.beatPhaseSec ?? 0),
+            };
+          });
         }
 
         // 1. New or restored Transfer capture from DAW
@@ -1285,9 +1741,14 @@ export default function App() {
             const buffer = await engineRef.current!.decodeFile(rawWav);
             if (disposed) return;
             await s.runAnalysis(buffer, 'auto', 'Захоплення з DAW', 'uploaded');
-            if (snap.bpm >= 40 && snap.bpm <= 240) {
+            if ((snap.hasHostTempo ?? true) && snap.bpm >= 40 && snap.bpm <= 240) {
               skipNextAutoSyncRef.current = true;
-              setProject((prev) => ({ ...prev, bpm: Math.round(snap.bpm) }));
+              setProject((prev) => ({
+                ...prev,
+                bpm: Math.round(snap.bpm),
+                timeSigNum: snap.hasHostTimeSig && snap.timeSigNum ? snap.timeSigNum : prev.timeSigNum,
+                timeSigDen: snap.hasHostTimeSig && snap.timeSigDen ? snap.timeSigDen : prev.timeSigDen,
+              }));
             }
             if (snap.hasSavedProject && !restoredSavedProjectRef.current) {
               await restoreSavedIfPresent(hasEdited);
@@ -1318,9 +1779,14 @@ export default function App() {
             const buffer = await engineRef.current!.decodeFile(rawWav);
             if (disposed) return;
             await s.runAnalysis(buffer, 'auto', snap.araName || 'ARA Audio', 'uploaded');
-            if (snap.bpm >= 40 && snap.bpm <= 240) {
+            if ((snap.hasHostTempo ?? true) && snap.bpm >= 40 && snap.bpm <= 240) {
               skipNextAutoSyncRef.current = true;
-              setProject((prev) => ({ ...prev, bpm: Math.round(snap.bpm) }));
+              setProject((prev) => ({
+                ...prev,
+                bpm: Math.round(snap.bpm),
+                timeSigNum: snap.hasHostTimeSig && snap.timeSigNum ? snap.timeSigNum : prev.timeSigNum,
+                timeSigDen: snap.hasHostTimeSig && snap.timeSigDen ? snap.timeSigDen : prev.timeSigDen,
+              }));
             }
             if (snap.hasSavedProject && !restoredSavedProjectRef.current) {
               await restoreSavedIfPresent(hasEdited);
@@ -1448,6 +1914,17 @@ export default function App() {
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) void handleImportAudioFile(f);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={trackAudioInputRef}
+        type="file"
+        accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.webm"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleAddAudioTrackFile(f);
           e.target.value = '';
         }}
       />
@@ -1811,12 +2288,12 @@ export default function App() {
             {isRecording
               ? formatTimecode(recordingSec)
               : timeDisplay === 'bars'
-              ? formatBarsBeats(playheadSec, project.bpm, project.timeSigNum)
+              ? formatBarsBeats(playheadSec, project.bpm, project.timeSigNum, project.beatPhaseSec ?? 0)
               : formatTimecode(playheadSec)}
           </button>
 
-          {/* Tempo & Time Signature */}
-          <div className="hidden md:flex items-center bg-[#121417] border border-[#32363D] rounded h-7 px-2 gap-1.5 text-[11px] font-mono tabular-nums">
+          {/* Tempo, Tempo Map & Time Signature */}
+          <div className="relative hidden md:flex items-center bg-[#121417] border border-[#32363D] rounded h-7 px-2 gap-1.5 text-[11px] font-mono tabular-nums" data-menu-root>
             <input
               type="number"
               min={40}
@@ -1831,13 +2308,25 @@ export default function App() {
                   chords:
                     prev.algorithm === 'percussive'
                       ? []
-                      : detectChordsFromNotes(prev.notes, bpm, prev.durationSec, prev.timeSigNum),
+                      : detectChordsFromNotes(prev.notes, bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0),
                 }));
               }}
               className="w-10 bg-transparent text-[#ECEFF4] text-right focus:outline-none"
               aria-label="Темп BPM"
             />
             <span className="text-[#7E8591]">BPM</span>
+            <button
+              type="button"
+              onClick={() => setShowTempoMap((v) => !v)}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-sans transition-colors ${
+                showTempoMap || (project.tempoMap?.length ?? 0) > 0
+                  ? 'bg-[#302723] text-[#F28A46]'
+                  : 'text-[#8C939E] hover:text-white hover:bg-[#23262B]'
+              }`}
+              title="Карта змінного темпу (Tempo Map)"
+            >
+              Карта{(project.tempoMap?.length ?? 0) > 0 ? ` (${project.tempoMap!.length})` : ''}
+            </button>
             <span className="text-[#3B4048]">|</span>
             <select
               value={project.timeSigNum}
@@ -1849,7 +2338,7 @@ export default function App() {
                   chords:
                     prev.algorithm === 'percussive'
                       ? []
-                      : detectChordsFromNotes(prev.notes, prev.bpm, prev.durationSec, num),
+                      : detectChordsFromNotes(prev.notes, prev.bpm, prev.durationSec, num, prev.beatPhaseSec ?? 0),
                 }));
               }}
               className="bg-transparent text-[#ECEFF4] focus:outline-none cursor-pointer"
@@ -1859,6 +2348,16 @@ export default function App() {
               <option value={3} className="bg-[#1D2024]">3/4</option>
               <option value={6} className="bg-[#1D2024]">6/8</option>
             </select>
+            {showTempoMap && (
+              <TempoMapPopover
+                baseBpm={project.bpm}
+                tempoMap={project.tempoMap ?? []}
+                playheadSec={playheadSec}
+                durationSec={project.durationSec}
+                onChange={(next: TempoPoint[]) => setProject((prev) => ({ ...prev, tempoMap: next }))}
+                onClose={() => setShowTempoMap(false)}
+              />
+            )}
           </div>
 
           <button
@@ -1976,7 +2475,11 @@ export default function App() {
                       : 'Передати відредаговане аудіо в DAW'
                 }
               >
-                {syncingDaw ? 'Передача…' : 'Застосувати в DAW'}
+                {syncingDaw && analysisProgress
+                  ? `Рендер ${Math.round(analysisProgress.value * 100)}%`
+                  : syncingDaw
+                    ? 'Передача…'
+                    : 'Застосувати в DAW'}
               </button>
             </>
           )}
@@ -1993,6 +2496,8 @@ export default function App() {
             active={activeMacro}
             selectedCount={selectedIds.size}
             totalCount={activeNoteCount}
+            visibleTrackCount={visibleTrackCount}
+            hasReferenceTrack={Boolean(referenceTrack)}
             onClose={() => setActiveMacro(null)}
             onApplyPitch={applyMacroPitch}
             onApplyTime={applyMacroTime}
@@ -2089,6 +2594,23 @@ export default function App() {
           >
             <Wrench className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Призначення DNA</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowTracksPanel((v) => !v)}
+            className={`h-7 px-2.5 flex items-center gap-1.5 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+              showTracksPanel
+                ? 'bg-[#302723] border-[#E26D28] text-[#F28A46]'
+                : 'bg-[#1D2024] border-[#383D46] text-[#C8CDD6] hover:text-white hover:bg-[#32363D]'
+            }`}
+            title="Мультитрек: керування кількома доріжками та референсом"
+            aria-pressed={showTracksPanel}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Доріжки</span>
+            {tracks.length > 1 && (
+              <span className="font-mono text-[10px] opacity-80">{tracks.length}</span>
+            )}
           </button>
         </div>
 
@@ -2187,6 +2709,22 @@ export default function App() {
 
       {/* MAIN WORKSPACE */}
       <main className="flex-1 flex min-h-0 overflow-hidden">
+        {showTracksPanel && (
+          <TracksPanel
+            tracks={tracks}
+            activeTrackId={activeTrackId}
+            onSelectTrack={switchTrack}
+            onToggleVisible={toggleTrackVisible}
+            onToggleMuted={toggleTrackMuted}
+            onToggleSolo={toggleTrackSolo}
+            onSetReference={setTrackReference}
+            onDeleteTrack={deleteTrack}
+            onAddAudioTrack={() => trackAudioInputRef.current?.click()}
+            onAddDemoTrack={addDemoTrack}
+            onQuantizeToRef={handleQuantizeToRef}
+            onClose={() => setShowTracksPanel(false)}
+          />
+        )}
         {viewOptions.showInspector && (
           <InspectorPanel
             project={project}
@@ -2215,6 +2753,7 @@ export default function App() {
 
         <NoteEditorStage
           project={project}
+          referenceTracks={referenceTracksOverlay}
           selectedIds={selectedIds}
           onSelectIds={setSelectedIds}
           activeTool={activeTool}
@@ -2261,8 +2800,10 @@ export default function App() {
           loopStartSec={loopStartSec}
           loopEndSec={loopEndSec}
           onLoopChange={(s, e) => {
-            setLoopStartSec(s);
-            setLoopEndSec(e);
+            const safeS = clamp(s, 0, Math.max(0, project.durationSec - 0.15));
+            const safeE = clamp(e, safeS + 0.15, project.durationSec);
+            setLoopStartSec(safeS);
+            setLoopEndSec(safeE);
             if (!loopEnabled) setLoopEnabled(true);
           }}
           masterVolume={masterVolume}
@@ -2292,7 +2833,8 @@ export default function App() {
               project.bpm,
               project.timeSigNum,
               project.timeSigDen,
-              project.name
+              project.name,
+              project.beatPhaseSec ?? 0
             );
             triggerBlobDownload(blob, `${safeSlug}.mid`);
             showToast(`Збережено ${safeSlug}.mid`);

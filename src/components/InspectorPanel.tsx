@@ -1,13 +1,16 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, RotateCcw, Trash2, Volume2, VolumeX } from 'lucide-react';
-import type { NoteBlob, ProjectState, ScaleConfig, ScaleId } from '../types/melodyne';
+import type { NoteBlob, ProjectState, ScaleConfig, ScaleId, TemperamentId } from '../types/melodyne';
 import {
+  extractScaleFromNotes,
   formatCents,
   formatDb,
+  getScaleIntervals,
   midiToHz,
   midiToNoteName,
   NOTE_NAMES_SHARP,
   SCALES,
+  TEMPERAMENTS,
 } from '../audio/musicTheory';
 import { clamp, defaultHarmonicEq } from '../audio/noteUtils';
 
@@ -617,19 +620,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
       {/* Bottom Scale & Reference Tuning Section */}
       <div className="shrink-0 p-3.5 border-t border-[#14161A] bg-[#1E2126] flex flex-col gap-2">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-[#D6DAE2]">Тональність і стрій</span>
-          {onAutoDetectKey && (
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onAutoDetectKey}
+              onClick={() => {
+                const extracted = extractScaleFromNotes(
+                  project.notes,
+                  project.scale.referenceHz,
+                  project.scale.temperament ?? 'equal'
+                );
+                onScaleChange(extracted);
+              }}
               disabled={project.notes.filter((n) => !n.isGhost).length === 0}
-              className="text-[10px] font-medium text-[#F28A46] hover:text-[#FFA96B] disabled:text-[#5F6672] transition-colors"
-              title="Автоматично визначити тональність за нотами"
+              className="text-[10px] font-medium text-[#8CD0FF] hover:text-white disabled:text-[#5F6672] transition-colors"
+              title="Витягти унікальний лад прямо з нот аудіо"
             >
-              Визначити
+              Витягти лад
             </button>
-          )}
+            {onAutoDetectKey && (
+              <button
+                type="button"
+                onClick={onAutoDetectKey}
+                disabled={project.notes.filter((n) => !n.isGhost).length === 0}
+                className="text-[10px] font-medium text-[#F28A46] hover:text-[#FFA96B] disabled:text-[#5F6672] transition-colors"
+                title="Автоматично визначити тональність за нотами"
+              >
+                Визначити
+              </button>
+            )}
+          </div>
         </div>
         <div className="grid grid-cols-[64px_1fr] gap-1.5">
           <select
@@ -646,7 +667,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </select>
           <select
             value={project.scale.scaleId}
-            onChange={(e) => onScaleChange({ ...project.scale, scaleId: e.target.value as ScaleId })}
+            onChange={(e) => {
+              const nextId = e.target.value as ScaleId;
+              const currentIntervals = getScaleIntervals(project.scale);
+              onScaleChange({
+                ...project.scale,
+                scaleId: nextId,
+                customIntervals: nextId === 'custom' ? currentIntervals : project.scale.customIntervals,
+              });
+            }}
             className="bg-[#15171A] border border-[#353941] rounded px-1.5 py-1 text-xs text-[#E7E9ED] focus:outline-none focus:border-[#E26D28] truncate"
             aria-label="Лад"
           >
@@ -657,6 +686,64 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             ))}
           </select>
         </div>
+
+        {/* Custom Scale Degree Editor (toggle any semitone to build/modify scales) */}
+        <div className="grid grid-cols-6 gap-1">
+          {Array.from({ length: 12 }, (_, step) => {
+            const pc = (project.scale.root + step) % 12;
+            const activeIntervals = getScaleIntervals(project.scale);
+            const isOn = activeIntervals.includes(step);
+            return (
+              <button
+                key={step}
+                type="button"
+                onClick={() => {
+                  const base = new Set(getScaleIntervals(project.scale));
+                  if (step === 0) {
+                    base.add(0);
+                  } else if (base.has(step)) {
+                    base.delete(step);
+                  } else {
+                    base.add(step);
+                  }
+                  const nextIntervals = Array.from(base).sort((a, b) => a - b);
+                  onScaleChange({
+                    ...project.scale,
+                    scaleId: 'custom',
+                    customIntervals: nextIntervals,
+                  });
+                }}
+                className={`py-0.5 text-[9px] font-mono rounded border transition-colors ${
+                  step === 0
+                    ? 'bg-[#E26D28] border-[#E26D28] text-white font-semibold'
+                    : isOn
+                    ? 'bg-[#312824] border-[#B86332] text-[#F6A166]'
+                    : 'bg-[#17191D] border-[#2C3037] text-[#6D7480] hover:text-[#CBD0D8]'
+                }`}
+                title={step === 0 ? 'Тоніка (завжди активна)' : `Перемкнути ступінь ${NOTE_NAMES_SHARP[pc]}`}
+              >
+                {NOTE_NAMES_SHARP[pc]}
+              </button>
+            );
+          })}
+        </div>
+
+        <label className="flex items-center justify-between text-[11px] gap-2">
+          <span className="text-[#8C939E] shrink-0">Темперація</span>
+          <select
+            value={project.scale.temperament ?? 'equal'}
+            onChange={(e) => onScaleChange({ ...project.scale, temperament: e.target.value as TemperamentId })}
+            className="flex-1 min-w-0 bg-[#15171A] border border-[#353941] rounded px-1.5 py-0.5 text-[10px] text-[#E7E9ED] focus:outline-none focus:border-[#E26D28] truncate"
+            aria-label="Система темперації"
+          >
+            {TEMPERAMENTS.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.nameUk}
+              </option>
+            ))}
+          </select>
+        </label>
+
         <div className="flex items-center justify-between text-[11px]">
           <span className="text-[#8C939E]">Камертон A4</span>
           <div className="flex items-center gap-1">

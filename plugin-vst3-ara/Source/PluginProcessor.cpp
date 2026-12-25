@@ -224,7 +224,22 @@ void MelodyneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
             if (const auto sec = pos->getTimeInSeconds())
                 hostTimeSec.store (*sec, std::memory_order_relaxed);
             if (const auto bpm = pos->getBpm())
-                hostBpm.store (*bpm, std::memory_order_relaxed);
+            {
+                if (*bpm >= 30.0 && *bpm <= 300.0)
+                {
+                    hostBpm.store (*bpm, std::memory_order_relaxed);
+                    hostHasTempo.store (true, std::memory_order_relaxed);
+                }
+            }
+            if (const auto sig = pos->getTimeSignature())
+            {
+                if (sig->numerator >= 1 && sig->numerator <= 16 && sig->denominator >= 1 && sig->denominator <= 16)
+                {
+                    hostTimeSigNum.store (sig->numerator, std::memory_order_relaxed);
+                    hostTimeSigDen.store (sig->denominator, std::memory_order_relaxed);
+                    hostHasTimeSig.store (true, std::memory_order_relaxed);
+                }
+            }
         }
     }
 
@@ -837,7 +852,11 @@ HostTransportSnapshot MelodyneAudioProcessor::getTransportSnapshot() const noexc
     return {
         hostPlaying.load (std::memory_order_relaxed),
         hostTimeSec.load (std::memory_order_relaxed),
-        hostBpm.load (std::memory_order_relaxed)
+        hostBpm.load (std::memory_order_relaxed),
+        hostTimeSigNum.load (std::memory_order_relaxed),
+        hostTimeSigDen.load (std::memory_order_relaxed),
+        hostHasTempo.load (std::memory_order_relaxed),
+        hostHasTimeSig.load (std::memory_order_relaxed)
     };
 }
 

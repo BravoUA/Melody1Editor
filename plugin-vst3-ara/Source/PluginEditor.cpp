@@ -238,6 +238,10 @@ std::optional<juce::WebBrowserComponent::Resource> MelodyneAudioProcessorEditor:
         obj->setProperty ("playing", transport.playing);
         obj->setProperty ("timeSec", transport.timeSec);
         obj->setProperty ("bpm", transport.bpm);
+        obj->setProperty ("timeSigNum", transport.timeSigNum);
+        obj->setProperty ("timeSigDen", transport.timeSigDen);
+        obj->setProperty ("hasHostTempo", transport.hasTempo);
+        obj->setProperty ("hasHostTimeSig", transport.hasTimeSig);
         obj->setProperty ("activeOffsetSec", audioProcessor.getActiveTimelineOffsetSec());
         obj->setProperty ("commitSeq", juce::String (audioProcessor.getCommitSeq()));
         obj->setProperty ("commitPingSeq", juce::String (audioProcessor.getCommitPingSeq()));

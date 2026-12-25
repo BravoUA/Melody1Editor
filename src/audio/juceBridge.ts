@@ -25,6 +25,10 @@ export interface HostStateSnapshot {
   playing: boolean;
   timeSec: number;
   bpm: number;
+  timeSigNum?: number;
+  timeSigDen?: number;
+  hasHostTempo?: boolean;
+  hasHostTimeSig?: boolean;
   activeOffsetSec: number;
   commitSeq: string;
   commitPingSeq?: string;
