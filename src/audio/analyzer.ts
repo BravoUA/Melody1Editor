@@ -9,6 +9,8 @@ export interface AnalysisResult {
   chords: ChordEvent[];
   scale: ScaleConfig;
   bpm: number;
+  timeSigNum?: number;
+  beatPhaseSec?: number;
   durationSec: number;
   sampleRate: number;
   algorithm: AlgorithmType;
@@ -36,41 +38,118 @@ function getMonoChannel(buffer: AudioBuffer, maxSamples: number): Float32Array {
   return out;
 }
 
+function getSideChannel(buffer: AudioBuffer, maxSamples: number): Float32Array | undefined {
+  if (buffer.numberOfChannels < 2) return undefined;
+  const len = Math.min(buffer.length, maxSamples);
+  const L = buffer.getChannelData(0);
+  const R = buffer.getChannelData(1);
+  const side = new Float32Array(len);
+  let energy = 0;
+  const step = Math.max(1, Math.floor(len / 8192));
+  for (let i = 0; i < len; i++) {
+    const s = (L[i] - R[i]) * 0.5;
+    side[i] = s;
+    if (i % step === 0) energy += s * s;
+  }
+  // Skip side FFT if recording is effectively dual-mono
+  return energy > 1e-4 ? side : undefined;
+}
+
 /**
- * 1-pole high-pass filter with configurable cutoff (e.g. ~24 Hz for bass/piano, ~55 Hz for vocal)
- * to remove DC offset and subsonic rumble without stripping instrument fundamentals.
+ * Zero-phase 2nd-order Butterworth high-pass filter (forward + backward filtfilt pass)
+ * for clean DC/rumble removal with zero phase smearing of low bass fundamentals.
  */
 function highpassAt(src: Float32Array, sr: number, cutoffHz: number): Float32Array {
-  const out = new Float32Array(src.length);
+  const n = src.length;
+  if (n < 8) return new Float32Array(src);
   const fc = clamp(cutoffHz, 12, 120);
-  const rc = 1 / (2 * Math.PI * fc);
-  const dt = 1 / sr;
-  const a = rc / (rc + dt);
-  let prevX = src[0] ?? 0;
-  let prevY = 0;
-  for (let i = 0; i < src.length; i++) {
-    const x = src[i];
-    const y = a * (prevY + x - prevX);
-    out[i] = y;
-    prevX = x;
-    prevY = y;
+  const k = Math.tan((Math.PI * fc) / sr);
+  const k2 = k * k;
+  const norm = 1 / (1 + Math.SQRT2 * k + k2);
+  const b0 = norm;
+  const b1 = -2 * norm;
+  const b2 = norm;
+  const a1 = 2 * (k2 - 1) * norm;
+  const a2 = (1 - Math.SQRT2 * k + k2) * norm;
+
+  const fwd = new Float32Array(n);
+  let x1 = src[0];
+  let x2 = src[0];
+  let y1 = 0;
+  let y2 = 0;
+  for (let i = 0; i < n; i++) {
+    const x0 = src[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    fwd[i] = y0;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = y0;
+  }
+
+  const out = new Float32Array(n);
+  x1 = fwd[n - 1];
+  x2 = fwd[n - 1];
+  y1 = 0;
+  y2 = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    const x0 = fwd[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    out[i] = y0;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = y0;
   }
   return out;
 }
 
+// Precomputed 21-tap Blackman-windowed-sinc half-band-safe low-pass kernel (fc ≈ 0.42 * Nyquist_orig)
+const DECIM_FIR_TAPS = 21;
+const DECIM_FIR_HALF = (DECIM_FIR_TAPS - 1) >> 1;
+const DECIM_FIR_KERNEL: Float32Array = (() => {
+  const h = new Float32Array(DECIM_FIR_TAPS);
+  const fc = 0.21; // normalized to full sample rate (< 0.25 so f > sr/4 is strongly attenuated)
+  let sum = 0;
+  for (let n = 0; n < DECIM_FIR_TAPS; n++) {
+    const m = n - DECIM_FIR_HALF;
+    const sinc = m === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * m) / (Math.PI * m);
+    const w =
+      0.42 -
+      0.5 * Math.cos((2 * Math.PI * n) / (DECIM_FIR_TAPS - 1)) +
+      0.08 * Math.cos((4 * Math.PI * n) / (DECIM_FIR_TAPS - 1));
+    h[n] = sinc * w;
+    sum += h[n];
+  }
+  const inv = 1 / sum;
+  for (let n = 0; n < DECIM_FIR_TAPS; n++) h[n] *= inv;
+  return h;
+})();
+
 /**
- * Computes 2x decimated mono copy (with [0.25, 0.5, 0.25] anti-alias kernel)
- * to double FFT frequency resolution and halve pitch-detection runtime on 44.1/48 kHz audio.
+ * Computes 2x decimated mono copy with a 21-tap Blackman-windowed-sinc FIR anti-aliasing filter
+ * so bright cymbals, vocals, and electric guitars do not fold back into the analysis band.
  */
 function decimate2x(src: Float32Array): Float32Array {
-  const len = src.length >> 1;
+  const srcLen = src.length;
+  const len = srcLen >> 1;
   const out = new Float32Array(len);
+  const k = DECIM_FIR_KERNEL;
+  const half = DECIM_FIR_HALF;
   for (let i = 0; i < len; i++) {
-    const j = i << 1;
-    const prev = j > 0 ? src[j - 1] : src[j];
-    const curr = src[j];
-    const next = j + 1 < src.length ? src[j + 1] : curr;
-    out[i] = prev * 0.25 + curr * 0.5 + next * 0.25;
+    const center = i << 1;
+    let acc = 0;
+    if (center >= half && center + half < srcLen) {
+      for (let t = 0; t < DECIM_FIR_TAPS; t++) {
+        acc += src[center + t - half] * k[t];
+      }
+    } else {
+      for (let t = 0; t < DECIM_FIR_TAPS; t++) {
+        const idx = clamp(center + t - half, 0, srcLen - 1);
+        acc += src[idx] * k[t];
+      }
+    }
+    out[i] = acc;
   }
   return out;
 }
@@ -83,10 +162,16 @@ function partialHz(f0: number, h: number, inharmonicityB: number): number {
   return f0 * h * Math.sqrt(1 + inharmonicityB * h * h);
 }
 
+interface YinCandidate {
+  hz: number;
+  prob: number;
+  cmnd: number;
+}
+
 /**
- * Reusable FFT-accelerated exact YIN pitch estimator (Wiener-Khinchin difference function).
- * Evaluates every single sample lag from tau = 1..maxLag with proper CMND normalization,
- * eliminating sample-skipping aliasing and high-octave bias.
+ * Reusable FFT-accelerated exact YIN / pYIN pitch estimator (Wiener-Khinchin difference function).
+ * Evaluates every single sample lag from tau = 1..maxLag with proper CMND normalization
+ * and emits probabilistic multi-candidate pitch hypotheses for HMM/Viterbi decoding.
  */
 class FastYin {
   private readonly winSize: number;
@@ -117,7 +202,7 @@ class FastYin {
     this.cmnd = new Float32Array(this.maxLag + 2);
   }
 
-  public estimate(signal: Float32Array, offset: number): { hz: number; confidence: number } {
+  private computeCmnd(signal: Float32Array, offset: number): boolean {
     const W = this.winSize;
     const H = this.half;
     const N = this.fftSize;
@@ -143,7 +228,7 @@ class FastYin {
     }
 
     const energy0 = pSq[H];
-    if (energy0 < 1e-8) return { hz: 0, confidence: 0 };
+    if (energy0 < 1e-8) return false;
 
     fftInPlace(r, im);
     fftInPlace(rk, ik);
@@ -166,6 +251,82 @@ class FastYin {
       runningSum += diff;
       cmnd[tau] = runningSum > 1e-12 ? (diff * tau) / runningSum : 1;
     }
+    return true;
+  }
+
+  private refineLag(tau: number): number {
+    const cmnd = this.cmnd;
+    const s0 = cmnd[tau - 1];
+    const s1 = cmnd[tau];
+    const s2 = cmnd[tau + 1];
+    const denom = 2 * (2 * s1 - s2 - s0);
+    const shift = Math.abs(denom) > 1e-6 ? (s2 - s0) / denom : 0;
+    return tau + clamp(shift, -0.5, 0.5);
+  }
+
+  /**
+   * Probabilistic YIN (pYIN): collects up to `maxCandidates` local minima of CMND
+   * weighted by a Beta(2, 18)-like threshold prior so Viterbi/HMM can preserve smooth
+   * glissandi and suppress octave flips.
+   */
+  public estimateCandidates(signal: Float32Array, offset: number, maxCandidates = 5): YinCandidate[] {
+    if (!this.computeCmnd(signal, offset)) return [];
+    const cmnd = this.cmnd;
+    const found: YinCandidate[] = [];
+    const thresholds = [0.05, 0.1, 0.15, 0.2, 0.28, 0.36, 0.45];
+    const threshWeights = [0.22, 0.25, 0.22, 0.14, 0.09, 0.05, 0.03];
+
+    let firstTau = -1;
+    let globalMinTau = -1;
+    let globalMinVal = Infinity;
+
+    for (let tau = this.minLag + 1; tau < this.maxLag - 1; tau++) {
+      const v = cmnd[tau];
+      if (v < globalMinVal) {
+        globalMinVal = v;
+        globalMinTau = tau;
+      }
+      if (v <= cmnd[tau - 1] && v <= cmnd[tau + 1] && v < 0.52) {
+        if (firstTau < 0) firstTau = tau;
+        let p = 0;
+        for (let t = 0; t < thresholds.length; t++) {
+          if (v < thresholds[t]) p += threshWeights[t];
+        }
+        // Mild preference for first harmonic dip (smaller tau = higher fundamental) vs sub-octave multiples
+        if (firstTau > 0 && tau > firstTau * 1.65) {
+          p *= 0.88;
+        }
+        const refined = this.refineLag(tau);
+        found.push({ hz: this.sampleRate / refined, prob: clamp(p + (1 - v) * 0.16, 0.01, 1), cmnd: v });
+      }
+    }
+
+    if (found.length === 0 && globalMinTau > this.minLag && globalMinVal < 0.45) {
+      const refined = this.refineLag(globalMinTau);
+      found.push({
+        hz: this.sampleRate / refined,
+        prob: clamp((1 - globalMinVal) * 0.65, 0.05, 0.9),
+        cmnd: globalMinVal,
+      });
+    }
+
+    if (found.length === 0) return [];
+
+    // Down-weight weak octave/sub-octave twins relative to the deepest dip
+    let bestCmnd = Infinity;
+    for (let i = 0; i < found.length; i++) {
+      if (found[i].cmnd < bestCmnd) bestCmnd = found[i].cmnd;
+    }
+    for (let i = 0; i < found.length; i++) {
+      if (found[i].cmnd > bestCmnd + 0.2) found[i].prob *= 0.55;
+    }
+    found.sort((a, b) => b.prob * (1 - b.cmnd * 0.2) - a.prob * (1 - a.cmnd * 0.2));
+    return found.slice(0, maxCandidates);
+  }
+
+  public estimate(signal: Float32Array, offset: number): { hz: number; confidence: number } {
+    if (!this.computeCmnd(signal, offset)) return { hz: 0, confidence: 0 };
+    const cmnd = this.cmnd;
 
     let bestTau = -1;
     const threshold = 0.16;
@@ -192,16 +353,10 @@ class FastYin {
       }
     }
 
-    const s0 = cmnd[bestTau - 1];
-    const s1 = cmnd[bestTau];
-    const s2 = cmnd[bestTau + 1];
-    const denom = 2 * (2 * s1 - s2 - s0);
-    const shift = Math.abs(denom) > 1e-6 ? (s2 - s0) / denom : 0;
-    const refinedTau = bestTau + clamp(shift, -0.5, 0.5);
-
+    const refinedTau = this.refineLag(bestTau);
     return {
       hz: this.sampleRate / refinedTau,
-      confidence: clamp(1 - s1, 0, 1),
+      confidence: clamp(1 - cmnd[bestTau], 0, 1),
     };
   }
 }
@@ -256,30 +411,189 @@ function computeRealWaveDetail(monoFull: Float32Array, startSec: number, durSec:
   return out;
 }
 
-function estimateBpm(flux: Float32Array, hopSec: number): number {
-  if (flux.length < 32) return 110;
-  const maxFrames = Math.min(flux.length, Math.floor(90 / hopSec));
-  const minBpm = 68;
-  const maxBpm = 165;
-  const minLag = Math.max(4, Math.floor(60 / (maxBpm * hopSec)));
-  const maxLag = Math.min(Math.floor(maxFrames / 2), Math.ceil(60 / (minBpm * hopSec)));
+interface TempoMeterEstimate {
+  bpm: number;
+  timeSigNum: number;
+  beatPhaseSec: number;
+}
 
-  let bestLag = Math.round(60 / (110 * hopSec));
-  let bestCorr = -Infinity;
+/**
+ * Multi-band comb-filter tempogram with half/double-time disambiguation,
+ * beat-phase (downbeat) estimation, and meter (3/4, 4/4, 6/8) detection.
+ * Samples evenly across long tracks (up to 3 minutes of frames) instead of only the intro.
+ */
+function estimateTempoAndMeter(
+  fluxTotal: Float32Array,
+  fluxLow: Float32Array,
+  fluxMid: Float32Array,
+  fluxHigh: Float32Array,
+  hopSec: number
+): TempoMeterEstimate {
+  const N = fluxTotal.length;
+  if (N < 32) return { bpm: 110, timeSigNum: 4, beatPhaseSec: 0 };
+
+  // Build locally normalized multi-band novelty envelope weighted toward kick/snare/attack
+  const novelty = new Float32Array(N);
+  let maxNov = 1e-6;
+  for (let i = 0; i < N; i++) {
+    const v = fluxTotal[i] * 0.28 + fluxLow[i] * 0.42 + fluxMid[i] * 0.22 + fluxHigh[i] * 0.18;
+    novelty[i] = v;
+    if (v > maxNov) maxNov = v;
+  }
+  const winRad = Math.max(4, Math.round(0.4 / hopSec));
+  const normNov = new Float32Array(N);
+  let prefix = 0;
+  for (let i = 0; i < Math.min(N, winRad); i++) prefix += novelty[i];
+  for (let i = 0; i < N; i++) {
+    const addIdx = i + winRad;
+    if (addIdx < N) prefix += novelty[addIdx];
+    const subIdx = i - winRad - 1;
+    if (subIdx >= 0) prefix -= novelty[subIdx];
+    const count = Math.min(N - 1, i + winRad) - Math.max(0, i - winRad) + 1;
+    const mean = prefix / Math.max(1, count);
+    normNov[i] = Math.max(0, (novelty[i] - mean * 0.85) / maxNov);
+  }
+
+  // Analyze up to ~180s across up to 3 windows (start/middle/end) to avoid rubato intros
+  const maxSpan = Math.min(N, Math.floor(180 / hopSec));
+  const segLen = Math.min(maxSpan, Math.floor(60 / hopSec));
+  const segStarts: number[] = [];
+  if (N <= segLen + 16) {
+    segStarts.push(0);
+  } else {
+    segStarts.push(0);
+    segStarts.push(Math.floor((N - segLen) * 0.5));
+    segStarts.push(Math.max(0, N - segLen));
+  }
+
+  const minBpm = 62;
+  const maxBpm = 188;
+  const minLag = Math.max(4, Math.floor(60 / (maxBpm * hopSec)));
+  const maxLag = Math.min(Math.floor(segLen / 3), Math.ceil(60 / (minBpm * hopSec)));
+  const acf = new Float64Array(maxLag + 2);
+
   for (let lag = minLag; lag <= maxLag; lag++) {
     let sum = 0;
-    for (let i = 0; i < maxFrames - lag; i++) {
-      sum += flux[i] * flux[i + lag];
+    let cnt = 0;
+    for (const s0 of segStarts) {
+      const end = Math.min(N, s0 + segLen) - lag;
+      for (let i = s0; i < end; i++) {
+        sum += normNov[i] * normNov[i + lag];
+        cnt++;
+      }
     }
+    acf[lag] = cnt > 0 ? sum / cnt : 0;
+  }
+
+  // Comb-filter score incorporating 1x, 2x, 3x, 4x harmonics and Gaussian tempo prior around 118 BPM
+  let bestLag = Math.round(60 / (118 * hopSec));
+  let bestScore = -Infinity;
+  const scores = new Float64Array(maxLag + 2);
+
+  for (let lag = minLag; lag <= maxLag; lag++) {
     const bpm = 60 / (lag * hopSec);
-    const prior = 1 - 0.18 * Math.pow((bpm - 110) / 55, 2);
-    const score = sum * prior;
-    if (score > bestCorr) {
-      bestCorr = score;
+    // Log-Gaussian prior centered at 118 BPM (σ ≈ 0.55 octaves)
+    const octDist = Math.log2(bpm / 118);
+    const prior = Math.exp(-0.5 * (octDist / 0.58) * (octDist / 0.58));
+
+    let comb = acf[lag] * 1.0;
+    if (lag * 2 <= maxLag) comb += acf[lag * 2] * 0.52;
+    if (lag * 3 <= maxLag) comb += acf[lag * 3] * 0.25;
+    if (lag * 4 <= maxLag) comb += acf[lag * 4] * 0.28;
+    const half = Math.round(lag * 0.5);
+    if (half >= minLag) comb += acf[half] * 0.16;
+
+    const score = comb * (0.45 + 0.55 * prior);
+    scores[lag] = score;
+    if (score > bestScore) {
+      bestScore = score;
       bestLag = lag;
     }
   }
-  return Math.round(clamp(60 / (bestLag * hopSec), 60, 180));
+
+  // Half/double-time disambiguation
+  let refinedLag = bestLag;
+  if (bestLag > minLag && bestLag < maxLag) {
+    const a = scores[bestLag - 1];
+    const b = scores[bestLag];
+    const c = scores[bestLag + 1];
+    const denom = a - 2 * b + c;
+    if (Math.abs(denom) > 1e-12) {
+      refinedLag += clamp((0.5 * (a - c)) / denom, -0.5, 0.5);
+    }
+  }
+
+  let bpm = 60 / (refinedLag * hopSec);
+  const dblLag = Math.round(refinedLag * 0.5);
+  const hlfLag = Math.round(refinedLag * 2);
+  if (bpm < 78 && dblLag >= minLag && acf[dblLag] > acf[bestLag] * 0.88) {
+    bpm *= 2;
+    refinedLag *= 0.5;
+  } else if (bpm > 158 && hlfLag <= maxLag && acf[hlfLag] > acf[bestLag] * 0.92) {
+    bpm *= 0.5;
+    refinedLag *= 2;
+  }
+  bpm = Math.round(clamp(bpm, 60, 190));
+  const beatLag = 60 / (bpm * hopSec);
+
+  // Beat-phase alignment (downbeat offset within 1 beat)
+  const phaseSteps = Math.max(4, Math.min(48, Math.round(beatLag)));
+  let bestPhase = 0;
+  let bestPhaseScore = -1;
+  const maxBeatsCheck = Math.min(120, Math.floor((N - 1) / beatLag));
+  for (let p = 0; p < phaseSteps; p++) {
+    const offset = (p / phaseSteps) * beatLag;
+    let s = 0;
+    for (let b = 0; b < maxBeatsCheck; b++) {
+      const idx = Math.round(offset + b * beatLag);
+      if (idx >= 0 && idx < N) s += normNov[idx];
+    }
+    if (s > bestPhaseScore) {
+      bestPhaseScore = s;
+      bestPhase = offset;
+    }
+  }
+  const beatPhaseSec = bestPhase * hopSec;
+
+  // Meter estimation (3/4 vs 4/4 vs 6/8) from accent periodicity along detected beat positions
+  const beatCount = Math.min(160, Math.floor((N - 1 - bestPhase) / beatLag));
+  let timeSigNum = 4;
+  if (beatCount >= 16) {
+    const beatAccent = new Float64Array(beatCount);
+    for (let b = 0; b < beatCount; b++) {
+      const idx = Math.round(bestPhase + b * beatLag);
+      const lo = Math.max(0, idx - 1);
+      const hi = Math.min(N - 1, idx + 1);
+      let pk = 0;
+      for (let k = lo; k <= hi; k++) {
+        // Weight low-band energy (kick) slightly higher for bar-1 accent detection
+        const val = fluxLow[k] * 0.65 + fluxTotal[k] * 0.35;
+        if (val > pk) pk = val;
+      }
+      beatAccent[b] = pk;
+    }
+
+    const barCorr = (period: number): number => {
+      let sum = 0;
+      let cnt = 0;
+      for (let b = 0; b < beatCount - period; b++) {
+        sum += beatAccent[b] * beatAccent[b + period];
+        cnt++;
+      }
+      return cnt > 0 ? sum / cnt : 0;
+    };
+
+    const c3 = barCorr(3);
+    const c4 = barCorr(4);
+    const c6 = barCorr(6);
+    if (c3 > c4 * 1.18 && c3 >= c6 * 0.96) {
+      timeSigNum = 3;
+    } else if (c6 > c4 * 1.24 && c6 > c3 * 1.1) {
+      timeSigNum = 6;
+    }
+  }
+
+  return { bpm, timeSigNum, beatPhaseSec };
 }
 
 function decomposePitchCurves(pitches: number[], center: number): { driftCurve: number[]; modCurve: number[] } {
@@ -332,6 +646,172 @@ function localMedianAt(arr: Float32Array, idx: number, radius: number, scratch: 
   if (scratch.length === 0) return 0;
   scratch.sort((a, b) => a - b);
   return scratch[scratch.length >> 1];
+}
+
+/**
+ * Viterbi/HMM decoder over per-frame pYIN pitch candidates.
+ * Preserves expressive slides/vibrato while eliminating octave flips and transient dropouts.
+ */
+function viterbiDecodeMonoContour(
+  candidatesPerFrame: (YinCandidate[] | null)[],
+  referenceHz: number,
+  outMidi: Float32Array,
+  outConf: Float32Array
+): void {
+  const n = candidatesPerFrame.length;
+  if (n === 0) return;
+
+  interface Node {
+    midi: number;
+    prob: number;
+    score: number;
+    back: number;
+  }
+
+  let prevNodes: Node[] = [];
+  const backPtrs: Int16Array[] = new Array(n);
+  const frameMidis: Float32Array[] = new Array(n);
+  const frameProbs: Float32Array[] = new Array(n);
+  const frameScores: Float32Array[] = new Array(n);
+
+  for (let f = 0; f < n; f++) {
+    const raw = candidatesPerFrame[f];
+    if (!raw || raw.length === 0) {
+      backPtrs[f] = new Int16Array(0);
+      frameMidis[f] = new Float32Array(0);
+      frameProbs[f] = new Float32Array(0);
+      frameScores[f] = new Float32Array(0);
+      prevNodes = [];
+      continue;
+    }
+
+    const kCount = raw.length;
+    const bp = new Int16Array(kCount);
+    const fm = new Float32Array(kCount);
+    const fp = new Float32Array(kCount);
+    const fs = new Float32Array(kCount);
+    const curNodes: Node[] = [];
+
+    for (let k = 0; k < kCount; k++) {
+      const m = hzToMidi(raw[k].hz, referenceHz);
+      const emit = Math.log(Math.max(1e-4, raw[k].prob));
+      fm[k] = m;
+      fp[k] = raw[k].prob;
+
+      let bestScore = emit;
+      let bestPrev = -1;
+      if (prevNodes.length > 0) {
+        for (let p = 0; p < prevNodes.length; p++) {
+          const dist = Math.abs(m - prevNodes[p].midi);
+          // Smooth quadratic cost for small slides/vibrato; strong penalty for octave/large jumps
+          let trans: number;
+          if (dist < 1.2) {
+            trans = -0.18 * dist * dist;
+          } else if (Math.abs(dist - 12) < 0.8) {
+            trans = -4.2;
+          } else if (dist < 7) {
+            trans = -0.35 - 0.28 * dist;
+          } else {
+            trans = -2.4 - 0.14 * dist;
+          }
+          const candScore = prevNodes[p].score + trans + emit;
+          if (candScore > bestScore || bestPrev === -1) {
+            bestScore = candScore;
+            bestPrev = p;
+          }
+        }
+      }
+      bp[k] = bestPrev;
+      fs[k] = bestScore;
+      curNodes.push({ midi: m, prob: raw[k].prob, score: bestScore, back: bestPrev });
+    }
+
+    backPtrs[f] = bp;
+    frameMidis[f] = fm;
+    frameProbs[f] = fp;
+    frameScores[f] = fs;
+    prevNodes = curNodes;
+  }
+
+  // Backtrack contiguous voiced runs independently
+  let f = n - 1;
+  while (f >= 0) {
+    if (frameMidis[f].length === 0) {
+      f--;
+      continue;
+    }
+    const endF = f;
+    let startF = f;
+    while (startF > 0 && frameMidis[startF - 1].length > 0) {
+      startF--;
+    }
+
+    let bestIdx = 0;
+    let bestS = -Infinity;
+    const endScores = frameScores[endF];
+    for (let k = 0; k < endScores.length; k++) {
+      if (endScores[k] > bestS) {
+        bestS = endScores[k];
+        bestIdx = k;
+      }
+    }
+
+    let curIdx = bestIdx;
+    for (let t = endF; t >= startF; t--) {
+      if (curIdx >= 0 && curIdx < frameMidis[t].length) {
+        outMidi[t] = frameMidis[t][curIdx];
+        outConf[t] = clamp(frameProbs[t][curIdx], 0.05, 1);
+        curIdx = backPtrs[t][curIdx];
+      }
+    }
+    f = startF - 1;
+  }
+}
+
+/**
+ * Estimates per-note string stiffness / inharmonicity coefficient B directly from upper partials
+ * (h = 2..6) in the magnitude spectrum using weighted regression against f_h = h·f0·sqrt(1 + B·h²).
+ */
+function estimateNoteInharmonicityB(
+  mag: Float32Array,
+  f0: number,
+  binHz: number,
+  baseB: number
+): number {
+  if (f0 <= 0 || f0 > 900 || baseB <= 0) return baseB;
+  let num = 0;
+  let den = 0;
+  for (let h = 2; h <= 6; h++) {
+    const predHz = partialHz(f0, h, baseB);
+    const center = predHz / binHz;
+    if (center >= mag.length - 3 || center < 2) break;
+    const lo = Math.max(1, Math.floor(center - 1.8));
+    const hi = Math.min(mag.length - 2, Math.ceil(center + 1.8));
+    let pk = lo;
+    let pkVal = 0;
+    for (let b = lo; b <= hi; b++) {
+      if (mag[b] > pkVal) {
+        pkVal = mag[b];
+        pk = b;
+      }
+    }
+    if (pkVal < 1e-4) continue;
+    const a = mag[pk - 1];
+    const b = mag[pk];
+    const c = mag[pk + 1];
+    const denom = a - 2 * b + c;
+    const off = Math.abs(denom) > 1e-9 ? clamp((0.5 * (a - c)) / denom, -0.5, 0.5) : 0;
+    const measHz = (pk + off) * binHz;
+    const ratio = measHz / (f0 * h);
+    if (ratio < 0.992 || ratio > 1.06) continue;
+    const bEst = Math.max(0, (ratio * ratio - 1) / (h * h));
+    const w = pkVal * h;
+    num += bEst * w;
+    den += w;
+  }
+  if (den <= 1e-5) return baseB;
+  // Blend conservatively with instrument prior so noisy partials cannot destabilize B
+  return clamp(baseB * 0.45 + (num / den) * 0.55, 0, 0.0025);
 }
 
 /**
@@ -589,31 +1069,47 @@ function detectBestAlgorithm(
 }
 
 /**
- * Computes per-frame high-frequency sibilance score (> 3.5 kHz) on full-rate mono audio.
+ * Computes per-frame sibilance/unvoiced score using dual-band HF energy (> 2.2 kHz for ш/ч,
+ * > 3.8 kHz for с/ц), zero-crossing rate, and optional spectral-flatness gating so bright
+ * tonal guitar picks or flutes are not misclassified as vocal sibilants.
  */
-function computeSibilanceRatio(monoFull: Float32Array, startIdx: number, len: number, sr: number): number {
+function computeSibilanceRatio(
+  monoFull: Float32Array,
+  startIdx: number,
+  len: number,
+  sr: number,
+  spectralFlatness = 0.5
+): number {
   const end = Math.min(monoFull.length, startIdx + len);
   if (end - startIdx < 16) return 0;
-  const a = Math.exp((-2 * Math.PI * 3500) / sr);
-  let lp = monoFull[startIdx];
+  const aLow = Math.exp((-2 * Math.PI * 2200) / sr);
+  const aHi = Math.exp((-2 * Math.PI * 3800) / sr);
+  let lpLow = monoFull[startIdx];
+  let lpHi = monoFull[startIdx];
   let totalE = 1e-9;
-  let hiE = 0;
+  let midSibE = 0;
+  let hiSibE = 0;
   let zcr = 0;
   let prev = monoFull[startIdx];
   for (let i = startIdx; i < end; i++) {
     const x = monoFull[i];
-    lp = (1 - a) * x + a * lp;
-    const hi = x - lp;
+    lpLow = (1 - aLow) * x + aLow * lpLow;
+    lpHi = (1 - aHi) * x + aHi * lpHi;
+    const midBand = lpHi - lpLow;
+    const hiBand = x - lpHi;
     totalE += x * x;
-    hiE += hi * hi;
+    midSibE += midBand * midBand;
+    hiSibE += hiBand * hiBand;
     if ((x >= 0 && prev < 0) || (x < 0 && prev >= 0)) zcr++;
     prev = x;
   }
   const rms = Math.sqrt(totalE / (end - startIdx));
   if (rms < 0.006) return 0;
-  const hfRatio = hiE / totalE;
+  const hfRatio = (hiSibE + midSibE * 0.55) / totalE;
   const zcrRate = zcr / (end - startIdx);
-  return clamp(hfRatio * 2.2 + Math.max(0, zcrRate - 0.16) * 2.8, 0, 1);
+  // Gate tonal high-frequency instruments (low flatness) down so flutes/picks aren't silenced
+  const flatnessGate = clamp(0.35 + spectralFlatness * 1.4, 0.35, 1.0);
+  return clamp((hfRatio * 2.15 + Math.max(0, zcrRate - 0.15) * 2.6) * flatnessGate, 0, 1);
 }
 
 /**
@@ -807,13 +1303,14 @@ export async function analyzeAudioBuffer(
   const sampleRate = buffer.sampleRate;
   const maxSamples = Math.min(buffer.length, Math.floor(sampleRate * MAX_ANALYSIS_SEC));
   const monoFull = getMonoChannel(buffer, maxSamples);
-  return analyzeMonoPcm(monoFull, sampleRate, requestedAlgorithm, referenceHz, onProgress, instrumentProfile);
+  const sideFull = getSideChannel(buffer, maxSamples);
+  return analyzeMonoPcm(monoFull, sampleRate, requestedAlgorithm, referenceHz, onProgress, instrumentProfile, sideFull);
 }
 
 /**
- * Worker-safe entry point that analyzes mono PCM samples (up to 10 minutes) with
- * per-instrument range, HPF, FFT resolution, inharmonicity, sibilance gating,
- * adaptive re-attacks, multi-band drum lanes, and auto-A4 tuning detection.
+ * Worker-safe entry point that analyzes mono (and optional stereo side) PCM samples (up to 10 minutes)
+ * with zero-phase Butterworth HPF, 21-tap FIR anti-aliasing, pYIN + Viterbi decoding, stereo Mid/Side
+ * polyphonic power spectrum, adaptive inharmonicity B, multi-band drum lanes, and tempogram/meter detection.
  */
 export async function analyzeMonoPcm(
   monoInput: Float32Array,
@@ -821,7 +1318,8 @@ export async function analyzeMonoPcm(
   requestedAlgorithm: AlgorithmType | 'auto',
   referenceHz = 440,
   onProgress?: (progress: number) => void,
-  instrumentProfile: InstrumentProfile = 'auto'
+  instrumentProfile: InstrumentProfile = 'auto',
+  stereoSideInput?: Float32Array
 ): Promise<AnalysisResult> {
   const maxSamples = Math.min(monoInput.length, Math.floor(sampleRate * MAX_ANALYSIS_SEC));
   const monoFull = monoInput.length === maxSamples ? monoInput : monoInput.subarray(0, maxSamples);
@@ -858,9 +1356,17 @@ export async function analyzeMonoPcm(
   await yieldFrame();
 
   const isPoly = algorithm.startsWith('polyphonic');
-  // Tight 4096-sample analysis window at 22 kHz with optional 8192-pt zero-padded FFT for crisp low-octave separation
-  const winSize = isPoly ? Math.min(4096, mono.length) : 1024;
+  // Incoherent stereo Mid/Side power spectrum only needed in polyphonic mode when side energy exists
+  let sideDec: Float32Array | null = null;
+  if (isPoly && stereoSideInput && stereoSideInput.length >= maxSamples) {
+    const sideHp = highpassAt(stereoSideInput.subarray(0, maxSamples), sampleRate, baseProfile.hpCutoffHz);
+    sideDec = useDecimate ? decimate2x(sideHp) : sideHp;
+  }
+
+  // Sharper 6144-sample window (zero-padded to 8192 FFT) for crisp low-end chord separation
   const fftSize = isPoly ? (effectiveProfile.polyFftSize === 8192 ? 8192 : 4096) : 1024;
+  const targetWin = isPoly ? (fftSize === 8192 ? 6144 : 4096) : 1024;
+  const winSize = Math.min(targetWin, mono.length);
   const hopSize = isPoly ? 512 : 256;
   const hopSec = hopSize / sr;
   const binHz = sr / fftSize;
@@ -869,6 +1375,8 @@ export async function analyzeMonoPcm(
   const window = createHannWindow(winSize);
   const real = new Float32Array(fftSize);
   const imag = new Float32Array(fftSize);
+  const sideReal = sideDec ? new Float32Array(fftSize) : null;
+  const sideImag = sideDec ? new Float32Array(fftSize) : null;
   const mag = new Float32Array(fftSize >> 1);
   const prevMag = new Float32Array(fftSize >> 1);
 
@@ -885,9 +1393,10 @@ export async function analyzeMonoPcm(
 
   let maxRms = 1e-6;
 
-  // Melodic arrays
+  // Melodic arrays (pYIN + Viterbi decoding)
   const monoMidi = new Float32Array(numFrames);
   const monoConf = new Float32Array(numFrames);
+  const pyinCandidates: (YinCandidate[] | null)[] = new Array(numFrames).fill(null);
   const frameHarmonics: (number[] | null)[] = new Array(numFrames).fill(null);
 
   // Polyphonic DNA tracks
@@ -923,6 +1432,7 @@ export async function analyzeMonoPcm(
 
   const maxPolyVoices = Math.min(8, Math.max(4, effectiveProfile.maxPolyVoices - 2));
   const maxGhostVoices = 2;
+  const maxTrackGap = algorithm === 'polyphonic-sustain' ? 4 : 3;
   let lastYield = performance.now();
 
   const lowBinEnd = Math.max(2, Math.floor(200 / binHz));
@@ -932,18 +1442,33 @@ export async function analyzeMonoPcm(
     const offset = f * hopSize;
     real.fill(0);
     imag.fill(0);
+    if (sideReal && sideImag) {
+      sideReal.fill(0);
+      sideImag.fill(0);
+    }
     let sumSq = 0;
     for (let i = 0; i < winSize; i++) {
       const s = mono[offset + i];
-      real[i] = s * window[i];
-      sumSq += s * s;
+      const w = window[i];
+      real[i] = s * w;
+      if (sideDec && sideReal) {
+        const sv = sideDec[offset + i];
+        sideReal[i] = sv * w;
+        sumSq += s * s + sv * sv;
+      } else {
+        sumSq += s * s;
+      }
     }
     const rms = Math.sqrt(sumSq / winSize);
     rmsArr[f] = rms;
     if (rms > maxRms) maxRms = rms;
 
     fftInPlace(real, imag);
+    if (sideReal && sideImag) {
+      fftInPlace(sideReal, sideImag);
+    }
     const half = fftSize >> 1;
+    const invNorm = 1 / (winSize * 0.5);
     let flux = 0;
     let fLo = 0;
     let fMid = 0;
@@ -953,9 +1478,17 @@ export async function analyzeMonoPcm(
     let eHi = 0;
     let cenNum = 0;
     let cenDen = 1e-9;
+    let geoLogSum = 0;
+    let ariSum = 0;
+    let flatCount = 0;
 
     for (let b = 0; b < half; b++) {
-      const m = Math.hypot(real[b], imag[b]) / (winSize * 0.5);
+      let m = Math.hypot(real[b], imag[b]) * invNorm;
+      if (sideReal && sideImag) {
+        const ms = Math.hypot(sideReal[b], sideImag[b]) * invNorm;
+        // Incoherent stereo power: sqrt(Mid^2 + Side^2) prevents L/R phase cancellation
+        m = Math.sqrt(m * m + ms * ms);
+      }
       mag[b] = m;
       if (b >= 1) {
         const diff = m - prevMag[b];
@@ -972,6 +1505,11 @@ export async function analyzeMonoPcm(
         else eHi += e;
         cenNum += b * binHz * m;
         cenDen += m;
+        if ((b & 3) === 0) {
+          geoLogSum += Math.log(Math.max(1e-7, m));
+          ariSum += m;
+          flatCount++;
+        }
       }
     }
     fluxArr[f] = flux;
@@ -983,17 +1521,26 @@ export async function analyzeMonoPcm(
     bandHighE[f] = eHi;
     centroidArr[f] = cenNum / cenDen;
 
-    sibArr[f] = rms > 0.004 ? computeSibilanceRatio(monoFull, offset * rateScale, hopSize * rateScale * 2, sampleRate) : 0;
+    const spectralFlatness =
+      flatCount > 0 && ariSum > 1e-6
+        ? clamp(Math.exp(geoLogSum / flatCount) / (ariSum / flatCount), 0, 1)
+        : 0.5;
+
+    sibArr[f] =
+      rms > 0.004
+        ? computeSibilanceRatio(monoFull, offset * rateScale, hopSize * rateScale * 2, sampleRate, spectralFlatness)
+        : 0;
 
     if (algorithm === 'melodic' || algorithm === 'universal') {
       const allowFrame = !useSibSkip || sibArr[f] < 0.72;
       if (rms > 0.0035 * effectiveProfile.rmsGateMultiplier && allowFrame) {
-        const res = yin.estimate(mono, offset);
-        if (res.hz >= minHz && res.hz <= maxHz && res.confidence > 0.34) {
-          monoMidi[f] = hzToMidi(res.hz, referenceHz);
-          monoConf[f] = res.confidence;
+        const cands = yin.estimateCandidates(mono, offset, 5).filter((c) => c.hz >= minHz && c.hz <= maxHz);
+        if (cands.length > 0 && cands[0].prob > 0.24) {
+          pyinCandidates[f] = cands;
+          monoMidi[f] = hzToMidi(cands[0].hz, referenceHz);
+          monoConf[f] = cands[0].prob;
           if (f % 2 === 0) {
-            frameHarmonics[f] = extract16Harmonics(mag, res.hz, binHz, inharmB);
+            frameHarmonics[f] = extract16Harmonics(mag, cands[0].hz, binHz, inharmB);
           }
         }
       }
@@ -1031,7 +1578,9 @@ export async function analyzeMonoPcm(
             }
           }
           const f0 = midiToHz(midi, referenceHz);
-          const harmonics = extract16Harmonics(mag, f0, binHz, inharmB);
+          // Per-note adaptive string stiffness / inharmonicity B refinement
+          const localB = inharmB > 0 ? estimateNoteInharmonicityB(residual, f0, binHz, inharmB) : 0;
+          const harmonics = extract16Harmonics(mag, f0, binHz, localB);
 
           const tooClose = peaks.some((p) => Math.abs(p.midi - midi) < 0.65);
           const isWeakOvertone = peaks.some((p) => {
@@ -1048,7 +1597,7 @@ export async function analyzeMonoPcm(
             });
           }
 
-          subtractHarmonicComb(residual, f0, binHz, inharmB, effectiveProfile.sharedHarmonicSoftness);
+          subtractHarmonicComb(residual, f0, binHz, localB, effectiveProfile.sharedHarmonicSoftness);
         }
 
         const usedTracks = new Set<PitchTrack>();
@@ -1062,13 +1611,29 @@ export async function analyzeMonoPcm(
 
         for (const peak of peaks) {
           let matched: PitchTrack | null = null;
-          let bestDist = 0.72;
+          let bestScore = Infinity;
           for (const tr of activeTracks) {
             if (usedTracks.has(tr)) continue;
-            if (f - tr.lastFrame > 2) continue;
+            const gap = f - tr.lastFrame;
+            if (gap > maxTrackGap) continue;
             const dist = Math.abs(tr.lastMidi - peak.midi);
-            if (dist < bestDist && !(isReattack && peak.salience > tr.frames[tr.frames.length - 1].salience * 1.48)) {
-              bestDist = dist;
+            // Predict slight pitch drift/vibrato velocity when bridging gaps
+            const nFrames = tr.frames.length;
+            let predMidi = tr.lastMidi;
+            if (nFrames >= 2) {
+              const dt = Math.max(1, tr.frames[nFrames - 1].frame - tr.frames[nFrames - 2].frame);
+              const vel = clamp((tr.frames[nFrames - 1].midi - tr.frames[nFrames - 2].midi) / dt, -0.18, 0.18);
+              predMidi += vel * gap * 0.5;
+            }
+            const predDist = Math.abs(predMidi - peak.midi);
+            const score = predDist + (gap - 1) * 0.12;
+            const maxAllowed = gap === 1 ? 0.78 : 0.62;
+            if (
+              dist < maxAllowed &&
+              score < bestScore &&
+              !(isReattack && peak.salience > tr.frames[nFrames - 1].salience * 1.48)
+            ) {
+              bestScore = score;
               matched = tr;
             }
           }
@@ -1107,7 +1672,7 @@ export async function analyzeMonoPcm(
       }
 
       for (let i = activeTracks.length - 1; i >= 0; i--) {
-        if (f - activeTracks[i].lastFrame > 2) {
+        if (f - activeTracks[i].lastFrame > maxTrackGap) {
           finishedTracks.push(activeTracks[i]);
           activeTracks.splice(i, 1);
         }
@@ -1127,6 +1692,7 @@ export async function analyzeMonoPcm(
   const noiseFloor = maxRms * 0.045 * effectiveProfile.rmsGateMultiplier;
 
   if (algorithm === 'melodic' || algorithm === 'universal') {
+    viterbiDecodeMonoContour(pyinCandidates, referenceHz, monoMidi, monoConf);
     smoothMonoPitchContour(monoMidi, monoConf, rmsArr, noiseFloor);
 
     let fluxSum = 0;
@@ -1508,9 +2074,9 @@ export async function analyzeMonoPcm(
     }
   }
 
-  const bpm = estimateBpm(fluxArr, hopSec);
+  const { bpm, timeSigNum, beatPhaseSec } = estimateTempoAndMeter(fluxArr, fluxLow, fluxMid, fluxHigh, hopSec);
   const scale = detectKeyFromNotes(notes, finalRefHz);
-  const chords = algorithm === 'percussive' ? [] : detectChordsFromNotes(notes, bpm, durationSec, 4);
+  const chords = algorithm === 'percussive' ? [] : detectChordsFromNotes(notes, bpm, durationSec, timeSigNum);
   onProgress?.(1);
 
   return {
@@ -1518,6 +2084,8 @@ export async function analyzeMonoPcm(
     chords,
     scale,
     bpm,
+    timeSigNum,
+    beatPhaseSec,
     durationSec: Math.max(2, durationSec),
     sampleRate,
     algorithm,

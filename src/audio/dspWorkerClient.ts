@@ -28,6 +28,22 @@ function extractMonoCopy(buffer: AudioBuffer): Float32Array {
   return out;
 }
 
+function extractSideCopy(buffer: AudioBuffer): Float32Array | undefined {
+  if (buffer.numberOfChannels < 2) return undefined;
+  const maxSamples = Math.min(buffer.length, Math.floor(buffer.sampleRate * MAX_ANALYSIS_SEC));
+  const L = buffer.getChannelData(0);
+  const R = buffer.getChannelData(1);
+  const side = new Float32Array(maxSamples);
+  let energy = 0;
+  const step = Math.max(1, Math.floor(maxSamples / 8192));
+  for (let i = 0; i < maxSamples; i++) {
+    const s = (L[i] - R[i]) * 0.5;
+    side[i] = s;
+    if (i % step === 0) energy += s * s;
+  }
+  return energy > 1e-4 ? side : undefined;
+}
+
 /**
  * Lazy Web Worker wrapper for heavy DSP analysis and WAV rendering,
  * with transparent main-thread fallback if a host WebView restricts module workers.
@@ -144,6 +160,7 @@ class DspWorkerClient {
     if (worker) {
       try {
         const mono = extractMonoCopy(buffer);
+        const side = extractSideCopy(buffer);
         const id = this.nextId++;
         return await new Promise<AnalysisResult>((resolve, reject) => {
           this.jobs.set(id, {
@@ -155,12 +172,15 @@ class DspWorkerClient {
             type: 'analyze',
             id,
             mono,
+            side,
             sampleRate: buffer.sampleRate,
             algorithm,
             referenceHz,
             instrumentProfile,
           };
-          worker.postMessage(msg, [mono.buffer]);
+          const transfer: Transferable[] = [mono.buffer];
+          if (side) transfer.push(side.buffer);
+          worker.postMessage(msg, transfer);
         });
       } catch {
         // Fall through to safe main-thread analysis

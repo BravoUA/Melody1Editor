@@ -199,8 +199,9 @@ function parabolicBinOffset(mag: Float32Array, pk: number, maxBin: number): numb
 }
 
 /**
- * Smoothly matches processed slice RMS back toward the source slice RMS so heavy
- * pitch shifts or formant edits do not dip or swell against neighboring original notes.
+ * Smoothly matches processed slice perceptual loudness (K-weighted BS.1770 approximation)
+ * back toward the source slice so heavy pitch shifts or formant edits do not dip or swell
+ * against neighboring original notes.
  */
 function matchSliceRms(
   inChannels: Float32Array[],
@@ -218,21 +219,30 @@ function matchSliceRms(
   let outSum = 0;
   let inCount = 0;
   let outCount = 0;
-  const inStep = Math.max(1, Math.floor(inLen / 2048));
-  const outStep = Math.max(1, Math.floor(outLen / 2048));
+  const inStep = Math.max(1, Math.floor(inLen / 4096));
+  const outStep = Math.max(1, Math.floor(outLen / 4096));
 
+  // Lightweight K-weighting proxy: blend raw energy with HF shelf emphasis (first difference)
   for (let c = 0; c < numCh; c++) {
     const ic = inChannels[c];
     const iEnd = Math.min(ic.length, inOffset + inLen);
+    let prev = ic[Math.max(0, inOffset)] ?? 0;
     for (let i = Math.max(0, inOffset); i < iEnd; i += inStep) {
-      inSum += ic[i] * ic[i];
+      const s = ic[i];
+      const kw = s + (s - prev) * 0.45;
+      inSum += kw * kw;
       inCount++;
+      prev = s;
     }
     const oc = outChannels[c];
     const oEnd = Math.min(oc.length, outOffset + outLen);
+    prev = oc[Math.max(0, outOffset)] ?? 0;
     for (let i = Math.max(0, outOffset); i < oEnd; i += outStep) {
-      outSum += oc[i] * oc[i];
+      const s = oc[i];
+      const kw = s + (s - prev) * 0.45;
+      outSum += kw * kw;
       outCount++;
+      prev = s;
     }
   }
   if (inCount === 0 || outCount === 0) return;
@@ -240,9 +250,9 @@ function matchSliceRms(
   const outRms = Math.sqrt(outSum / outCount);
   if (inRms < 1e-4 || outRms < 1e-4) return;
   const rawGain = clamp(inRms / outRms, minGain, maxGain);
-  // Apply gentle damping (75%) so natural dynamic character stays intact
-  const gain = lerp(1, rawGain, 0.75);
-  if (Math.abs(gain - 1) < 0.03) return;
+  // Apply gentle damping (78%) so natural dynamic character stays intact
+  const gain = lerp(1, rawGain, 0.78);
+  if (Math.abs(gain - 1) < 0.025) return;
   for (let c = 0; c < outChannels.length; c++) {
     const oc = outChannels[c];
     for (let i = 0; i < oc.length; i++) {
@@ -338,13 +348,16 @@ function tdPsolaShift(
     return clamp(sr / hz, sr / safeMaxHz, sr / safeMinHz);
   };
 
-  // Detect pitch marks anchored to strongest positive/negative polarity
+  // Detect pitch marks anchored to strongest positive/negative polarity using energy-weighted
+  // period-consistency scoring (DP-style continuity cost prevents cycle-jumping on vocal fry/brass)
   let posPeak = 0;
   let negPeak = 0;
+  let globalPeak = 1e-5;
   for (let i = 0; i < lp.length; i++) {
     if (lp[i] > posPeak) posPeak = lp[i];
     if (-lp[i] > negPeak) negPeak = -lp[i];
   }
+  globalPeak = Math.max(posPeak, negPeak, 1e-5);
   const sign = negPeak > posPeak * 1.15 ? -1 : 1;
 
   const refinePeak = (idx: number): number => {
@@ -373,6 +386,7 @@ function tdPsolaShift(
   }
 
   let cur = refinePeak(bestStart);
+  let prevAmp = Math.max(1e-5, lp[Math.round(cur)] * sign);
   while (cur < mono.length - 4) {
     const u = clamp((cur - padSamples) / origLen, 0, 1);
     const t0 = periodAtU(u);
@@ -380,22 +394,33 @@ function tdPsolaShift(
     markPeriods.push(t0);
 
     const nominalNext = cur + t0;
-    const rad = Math.max(4, Math.round(t0 * 0.3));
+    const rad = Math.max(4, Math.round(t0 * 0.34));
     const lo = Math.max(Math.ceil(cur + t0 * 0.55), Math.floor(nominalNext - rad));
     const hi = Math.min(mono.length - 2, Math.ceil(nominalNext + rad));
     if (lo >= hi) break;
 
     let pick = Math.round(nominalNext);
-    let pickVal = -Infinity;
+    let pickScore = -Infinity;
+    const invRad = 1 / Math.max(1, rad);
     for (let i = lo; i <= hi; i++) {
-      const v = lp[i] * sign;
-      if (v > pickVal) {
-        pickVal = v;
+      const a = lp[i] * sign;
+      const isLocalMax = a >= lp[i - 1] * sign && a >= lp[i + 1] * sign;
+      const distNorm = (i - nominalNext) * invRad;
+      // Score combines peak prominence, local-max bonus, amplitude continuity, and period consistency
+      const ampRatio = Math.abs(a - prevAmp) / Math.max(globalPeak * 0.15, prevAmp);
+      const score =
+        (a / globalPeak) * 1.25 +
+        (isLocalMax ? 0.35 : 0) -
+        distNorm * distNorm * 0.68 -
+        Math.min(0.6, ampRatio * 0.2);
+      if (score > pickScore) {
+        pickScore = score;
         pick = i;
       }
     }
     const refined = refinePeak(pick);
     cur = Math.max(cur + 12, refined);
+    prevAmp = lerp(prevAmp, Math.max(1e-5, lp[pick] * sign), 0.35);
   }
 
   if (marks.length < 3) {
@@ -478,9 +503,9 @@ function tdPsolaShift(
 }
 
 /**
- * Cepstral (liftered) spectral-envelope formant-preserving phase vocoder with identity phase-locking.
- * Used for large melodic vocal pitch shifts (> 3.5 st) or strong formant edits (|formantCents| > 250)
- * where TD-PSOLA grain repetition starts sounding buzzy.
+ * True-Envelope (Imai/Roebel iterative cepstrum) formant-preserving phase vocoder
+ * with valley-based region-of-influence phase locking and sub-bin splat frequency reassignment.
+ * Produces clean, non-nasal vocal formants across high notes (> 600 Hz) and wide shifts.
  */
 function cepstralFormantPvShift(
   channels: Float32Array[],
@@ -509,12 +534,16 @@ function cepstralFormantPvShift(
   const imag = new Float32Array(fftSize);
   const cepR = new Float32Array(fftSize);
   const cepI = new Float32Array(fftSize);
+  const logMag = new Float32Array(half + 1);
+  const teTarget = new Float32Array(half + 1);
   const outR = new Float32Array(fftSize);
   const outI = new Float32Array(fftSize);
   const mag = new Float32Array(half + 1);
   const phase = new Float32Array(half + 1);
   const env = new Float32Array(half + 1);
   const peaks = new Int32Array(half + 1);
+  const peakSub = new Float32Array(half + 1);
+  const valleys = new Int32Array(half + 1);
   const peakSynPhase = new Float32Array(half + 1);
   const formantRatioBase = Math.pow(2, clamp(note.formantCents, -1200, 1200) / 1200);
   const stretchRatio = origLen / outLen;
@@ -548,9 +577,7 @@ function cepstralFormantPvShift(
         const m = Math.hypot(r, im);
         mag[b] = m;
         phase[b] = Math.atan2(im, r);
-        const lm = Math.log(Math.max(1e-7, m));
-        cepR[b] = lm;
-        if (b > 0 && b < half) cepR[fftSize - b] = lm;
+        logMag[b] = Math.log(Math.max(1e-7, m));
       }
 
       if (firstFrame) {
@@ -578,37 +605,57 @@ function cepstralFormantPvShift(
         nextSynPhase.set(phase);
       } else {
         if (applyEnvelope) {
-          // Real cepstrum low-quefrency lifter for smooth spectral envelope
-          cepI.fill(0);
-          ifftInPlace(cepR, cepI);
+          // True Envelope (iterative cepstrum): hugs spectral peaks without harmonic ripple
           const origF0 = clamp(midiToHz(evaluateOriginalPitch(note, u), referenceHz), minHz, maxHz);
-          const qCut = clamp(Math.round(sr / (origF0 * (isVocalEnvelope ? 1.45 : 1.75))), 14, 140);
+          // Proper cepstral order <= sr / (2 * f0) prevents tracking pitch ripple on high notes
+          const qCut = clamp(Math.round(sr / (origF0 * (isVocalEnvelope ? 1.95 : 2.1))), 10, 110);
           const taperLo = Math.max(2, qCut - 4);
           const taperHi = Math.min(half, qCut + 4);
           const taperSpan = Math.max(1, taperHi - taperLo);
-          for (let q = 1; q <= half; q++) {
-            let wl = 1;
-            if (q > taperHi) wl = 0;
-            else if (q >= taperLo) wl = 0.5 * (1 + Math.cos(((q - taperLo) / taperSpan) * Math.PI));
-            cepR[q] *= wl;
-            if (q < half) cepR[fftSize - q] *= wl;
+
+          teTarget.set(logMag);
+          const iterations = 4;
+          for (let it = 0; it < iterations; it++) {
+            for (let b = 0; b <= half; b++) {
+              const lm = teTarget[b];
+              cepR[b] = lm;
+              if (b > 0 && b < half) cepR[fftSize - b] = lm;
+            }
+            cepI.fill(0);
+            ifftInPlace(cepR, cepI);
+            for (let q = 1; q <= half; q++) {
+              let wl = 1;
+              if (q > taperHi) wl = 0;
+              else if (q >= taperLo) wl = 0.5 * (1 + Math.cos(((q - taperLo) / taperSpan) * Math.PI));
+              cepR[q] *= wl;
+              if (q < half) cepR[fftSize - q] *= wl;
+            }
+            cepI.fill(0);
+            fftInPlace(cepR, cepI);
+            if (it < iterations - 1) {
+              for (let b = 0; b <= half; b++) {
+                // Keep log magnitude floor lifted to the current smooth envelope
+                const smooth = cepR[b];
+                if (smooth > teTarget[b]) teTarget[b] = smooth;
+              }
+            }
           }
-          cepI.fill(0);
-          fftInPlace(cepR, cepI);
           for (let b = 0; b <= half; b++) {
             env[b] = Math.exp(clamp(cepR[b], -18, 12));
           }
         }
 
-        // Locate spectral peaks and propagate synthesis phase with identity phase-locking
+        // Locate spectral peaks and refine instantaneous frequency
         let numPeaks = 0;
         for (let b = 1; b < half; b++) {
           if (mag[b] >= mag[b - 1] && mag[b] >= mag[b + 1]) {
-            peaks[numPeaks++] = b;
+            peaks[numPeaks] = b;
+            const subOff = parabolicBinOffset(mag, b, half);
+            peakSub[numPeaks] = b + subOff;
+            numPeaks++;
             if (firstFrame) {
               peakSynPhase[b] = phase[b];
             } else {
-              const subOff = parabolicBinOffset(mag, b, half);
               const refOmega = (2 * Math.PI * (b + subOff)) / fftSize;
               const expected = refOmega * anaHop;
               const dPhase = wrapPhase(phase[b] - prevPhase[b] - expected);
@@ -618,29 +665,57 @@ function cepstralFormantPvShift(
           }
         }
         if (numPeaks === 0) {
-          peaks[numPeaks++] = 1;
+          peaks[0] = 1;
+          peakSub[0] = 1;
+          numPeaks = 1;
           peakSynPhase[1] = phase[1];
         }
 
+        // Find spectral valleys (local minima) between adjacent peaks for Voronoi ROI phase locking
+        for (let p = 0; p < numPeaks - 1; p++) {
+          const pA = peaks[p];
+          const pB = peaks[p + 1];
+          let minBin = pA + ((pB - pA) >> 1);
+          let minVal = Infinity;
+          for (let k = pA; k <= pB; k++) {
+            if (mag[k] < minVal) {
+              minVal = mag[k];
+              minBin = k;
+            }
+          }
+          valleys[p] = minBin;
+        }
+        valleys[numPeaks - 1] = half;
+
+        // Synthesize with valley ROI phase locking & fractional sub-bin splat distribution
         let pIdx = 0;
         for (let b = 1; b < half; b++) {
-          while (pIdx + 1 < numPeaks && peaks[pIdx + 1] <= b) {
+          while (pIdx < numPeaks - 1 && b > valleys[pIdx]) {
             pIdx++;
           }
-          let pk = peaks[pIdx];
-          if (pIdx + 1 < numPeaks && peaks[pIdx + 1] - b < b - pk) {
-            pk = peaks[pIdx + 1];
-          }
+          const pk = peaks[pIdx];
+          const pkSub = peakSub[pIdx];
           const lockedPhase = wrapPhase(peakSynPhase[pk] + (phase[b] - phase[pk]));
           nextSynPhase[b] = lockedPhase;
 
-          const tb = Math.round(pk * ratio) + (b - pk);
-          if (tb >= 1 && tb < half) {
-            const envIdx = clamp(Math.round(tb / formantRatio), 0, half);
-            const envGain = !applyEnvelope ? 1 : clamp(env[envIdx] / Math.max(1e-6, env[b]), 0.15, 6.0);
-            const amp = mag[b] * envGain;
-            outR[tb] += amp * Math.cos(lockedPhase);
-            outI[tb] += amp * Math.sin(lockedPhase);
+          const tbFloat = pkSub * ratio + (b - pk);
+          const tbLo = Math.floor(tbFloat);
+          const frac = tbFloat - tbLo;
+          const envIdx = clamp(Math.round(tbFloat / formantRatio), 0, half);
+          const envGain = !applyEnvelope ? 1 : clamp(env[envIdx] / Math.max(1e-6, env[b]), 0.16, 5.2);
+          const amp = mag[b] * envGain;
+          const re = amp * Math.cos(lockedPhase);
+          const im = amp * Math.sin(lockedPhase);
+
+          if (tbLo >= 1 && tbLo < half) {
+            const w0 = 1 - frac;
+            outR[tbLo] += re * w0;
+            outI[tbLo] += im * w0;
+          }
+          const tbHi = tbLo + 1;
+          if (tbHi >= 1 && tbHi < half && frac > 1e-4) {
+            outR[tbHi] += re * frac;
+            outI[tbHi] += im * frac;
           }
         }
       }
@@ -769,32 +844,27 @@ function wsolaPitchTimeShift(
   return outChannels;
 }
 
-function median5(a: number, b: number, c: number, d: number, e: number): number {
-  let x0 = a;
-  let x1 = b;
-  let x2 = c;
-  let x3 = d;
-  let x4 = e;
-  let t: number;
-  if (x0 > x1) { t = x0; x0 = x1; x1 = t; }
-  if (x3 > x4) { t = x3; x3 = x4; x4 = t; }
-  if (x0 > x2) { t = x0; x0 = x2; x2 = t; }
-  if (x1 > x2) { t = x1; x1 = x2; x2 = t; }
-  if (x0 > x3) { t = x0; x0 = x3; x3 = t; }
-  if (x2 > x3) { t = x2; x2 = x3; x3 = t; }
-  if (x1 > x4) { t = x1; x1 = x4; x4 = t; }
-  if (x1 > x2) { t = x1; x1 = x2; x2 = t; }
-  if (x3 > x4) { t = x3; x3 = x4; x4 = t; }
-  if (x2 > x3) { t = x2; x2 = x3; x3 = t; }
-  return x2;
+/**
+ * Zero-allocation insertion-sort median over `count` values (<= 17) in `buf`.
+ */
+function medianOfBuf(buf: Float32Array, count: number): number {
+  for (let i = 1; i < count; i++) {
+    const key = buf[i];
+    let j = i - 1;
+    while (j >= 0 && buf[j] > key) {
+      buf[j + 1] = buf[j];
+      j--;
+    }
+    buf[j + 1] = key;
+  }
+  return buf[count >> 1];
 }
 
 /**
  * Stereo phase-linked Harmonic-Percussive Source Separation (HPSS) phase vocoder
  * for Universal, Synth/Pad, and full Mix material.
- * Separates sustained harmonic beds (smooth identity-phase-locked PV shift) from
- * sharp percussive transients (unshifted sharp attack passthrough) with identical
- * L/R phase rotation so stereo width stays rock-solid.
+ * Uses wider 11-frame temporal x 11-bin frequency anisotropic Wiener masks (p = 2),
+ * spectral-flux transient preservation, valley ROI phase locking, and sub-bin splat shifting.
  */
 function hpssUniversalShift(
   channels: Float32Array[],
@@ -816,28 +886,28 @@ function hpssUniversalShift(
   const hop = fftSize >> 3;
   const win = createHannWindow(fftSize);
 
-  // Rolling 5-frame magnitude buffer for fast temporal harmonic median
-  const magRing: Float32Array[] = [
-    new Float32Array(half + 1),
-    new Float32Array(half + 1),
-    new Float32Array(half + 1),
-    new Float32Array(half + 1),
-    new Float32Array(half + 1),
-  ];
+  const HPSS_TIME = 11;
+  const HPSS_FREQ_HALF = 5;
+  const magRing: Float32Array[] = [];
+  for (let i = 0; i < HPSS_TIME; i++) magRing.push(new Float32Array(half + 1));
+  const medScratch = new Float32Array(HPSS_TIME);
   let ringIdx = 0;
   let ringFilled = 0;
 
   const midR = new Float32Array(fftSize);
   const midI = new Float32Array(fftSize);
   const midMag = new Float32Array(half + 1);
+  const prevMidMag = new Float32Array(half + 1);
   const midPhase = new Float32Array(half + 1);
   const prevMidPhase = new Float32Array(half + 1);
   const prevSynPhase = new Float32Array(half + 1);
   const nextSynPhase = new Float32Array(half + 1);
   const peaks = new Int32Array(half + 1);
+  const peakSub = new Float32Array(half + 1);
+  const valleys = new Int32Array(half + 1);
   const peakSynPhase = new Float32Array(half + 1);
   const binPhaseDelta = new Float32Array(half + 1);
-  const binTarget = new Int32Array(half + 1);
+  const binTargetFloat = new Float32Array(half + 1);
   const hMask = new Float32Array(half + 1);
 
   const chR = channels.map(() => new Float32Array(fftSize));
@@ -848,6 +918,7 @@ function hpssUniversalShift(
   const stretchRatio = origLen / outLen;
   let firstFrame = true;
   let prevOrigCenter = 0;
+  let avgFlux = 0;
 
   for (let pos = -fftSize + hop; pos < totalOut; pos += hop) {
     const synCenter = pos + half;
@@ -873,37 +944,48 @@ function hpssUniversalShift(
       outI[c].fill(0);
     }
 
+    let flux = 0;
     for (let b = 0; b <= half; b++) {
       const m = Math.hypot(midR[b], midI[b]);
       midMag[b] = m;
       midPhase[b] = Math.atan2(midI[b], midR[b]);
+      if (!firstFrame && b >= 1) {
+        const d = m - prevMidMag[b];
+        if (d > 0) flux += d;
+      }
     }
+    flux /= Math.max(1, half);
+    const isTransient = !firstFrame && avgFlux > 0 && flux > avgFlux * 2.6 && flux > 1e-3;
+    avgFlux = firstFrame ? flux : avgFlux * 0.85 + flux * 0.15;
+
     magRing[ringIdx].set(midMag);
-    ringIdx = (ringIdx + 1) % 5;
-    if (ringFilled < 5) ringFilled++;
+    ringIdx = (ringIdx + 1) % HPSS_TIME;
+    if (ringFilled < HPSS_TIME) ringFilled++;
 
     if (firstFrame) {
       prevMidPhase.set(midPhase);
       prevSynPhase.set(midPhase);
-      for (let k = 1; k < 5; k++) magRing[k].set(midMag);
+      prevMidMag.set(midMag);
+      for (let k = 1; k < HPSS_TIME; k++) magRing[k].set(midMag);
     }
 
-    // Soft Wiener HPSS mask using temporal median (harmonic) vs frequency median (percussive)
-    const r0 = magRing[0];
-    const r1 = magRing[1];
-    const r2 = magRing[2];
-    const r3 = magRing[3];
-    const r4 = magRing[4];
+    // Wider 11x11 anisotropic Wiener HPSS mask (p = 2) with transient protection
     for (let b = 0; b <= half; b++) {
-      const hm = ringFilled >= 3 ? median5(r0[b], r1[b], r2[b], r3[b], r4[b]) : midMag[b];
-      const b0 = Math.max(0, b - 2);
-      const b1 = Math.max(0, b - 1);
-      const b3 = Math.min(half, b + 1);
-      const b4 = Math.min(half, b + 2);
-      const pm = median5(midMag[b0], midMag[b1], midMag[b], midMag[b3], midMag[b4]);
+      let hm = midMag[b];
+      if (ringFilled >= 5) {
+        for (let t = 0; t < ringFilled; t++) medScratch[t] = magRing[t][b];
+        hm = medianOfBuf(medScratch, ringFilled);
+      }
+      const lo = Math.max(0, b - HPSS_FREQ_HALF);
+      const hi = Math.min(half, b + HPSS_FREQ_HALF);
+      let fCount = 0;
+      for (let kb = lo; kb <= hi; kb++) medScratch[fCount++] = midMag[kb];
+      const pm = medianOfBuf(medScratch, fCount);
       const h2 = hm * hm;
       const p2 = pm * pm;
-      hMask[b] = h2 + p2 > 1e-12 ? h2 / (h2 + p2) : 0.5;
+      const rawH = h2 + p2 > 1e-12 ? h2 / (h2 + p2) : 0.5;
+      // Preserve sharp transient attacks during pitch/time stretch
+      hMask[b] = isTransient ? rawH * 0.35 : rawH;
     }
 
     const u = clamp((synCenter - xfadeSamples) / outLen, 0, 1);
@@ -914,11 +996,13 @@ function hpssUniversalShift(
     let numPeaks = 0;
     for (let b = 1; b < half; b++) {
       if (midMag[b] >= midMag[b - 1] && midMag[b] >= midMag[b + 1]) {
-        peaks[numPeaks++] = b;
-        if (firstFrame) {
+        peaks[numPeaks] = b;
+        const subOff = parabolicBinOffset(midMag, b, half);
+        peakSub[numPeaks] = b + subOff;
+        numPeaks++;
+        if (firstFrame || isTransient) {
           peakSynPhase[b] = midPhase[b];
         } else {
-          const subOff = parabolicBinOffset(midMag, b, half);
           const refOmega = (2 * Math.PI * (b + subOff)) / fftSize;
           const expected = refOmega * anaHop;
           const dPhase = wrapPhase(midPhase[b] - prevMidPhase[b] - expected);
@@ -928,21 +1012,38 @@ function hpssUniversalShift(
       }
     }
     if (numPeaks === 0) {
-      peaks[numPeaks++] = 1;
+      peaks[0] = 1;
+      peakSub[0] = 1;
+      numPeaks = 1;
       peakSynPhase[1] = midPhase[1];
     }
 
+    for (let p = 0; p < numPeaks - 1; p++) {
+      const pA = peaks[p];
+      const pB = peaks[p + 1];
+      let minBin = pA + ((pB - pA) >> 1);
+      let minVal = Infinity;
+      for (let k = pA; k <= pB; k++) {
+        if (midMag[k] < minVal) {
+          minVal = midMag[k];
+          minBin = k;
+        }
+      }
+      valleys[p] = minBin;
+    }
+    valleys[numPeaks - 1] = half;
+
     let pIdx = 0;
     for (let b = 1; b < half; b++) {
-      while (pIdx + 1 < numPeaks && peaks[pIdx + 1] <= b) pIdx++;
-      let pk = peaks[pIdx];
-      if (pIdx + 1 < numPeaks && peaks[pIdx + 1] - b < b - pk) pk = peaks[pIdx + 1];
+      while (pIdx < numPeaks - 1 && b > valleys[pIdx]) pIdx++;
+      const pk = peaks[pIdx];
+      const pkSub = peakSub[pIdx];
       nextSynPhase[b] = wrapPhase(peakSynPhase[pk] + (midPhase[b] - midPhase[pk]));
       binPhaseDelta[b] = wrapPhase(nextSynPhase[b] - midPhase[b]);
-      binTarget[b] = Math.round(pk * ratio) + (b - pk);
+      binTargetFloat[b] = pkSub * ratio + (b - pk);
     }
 
-    // Apply identical stereo phase shift delta to harmonic component; keep percussive transient unshifted
+    // Apply identical stereo phase shift delta & fractional sub-bin splat to harmonic bed
     for (let c = 0; c < numCh; c++) {
       const cr = chR[c];
       const ci = chI[c];
@@ -959,19 +1060,29 @@ function hpssUniversalShift(
         const rr = cr[b];
         const ii = ci[b];
 
-        // Percussive/transient energy stays at original bin with crisp phase
         if (pm > 0.01) {
           oR[b] += rr * pm;
           oI[b] += ii * pm;
         }
-        // Harmonic bed shifts pitch with stereo-linked identity phase-locking
-        const tb = binTarget[b];
-        if (hm > 0.01 && tb >= 1 && tb < half) {
+        if (hm > 0.01) {
+          const tbFloat = binTargetFloat[b];
+          const tbLo = Math.floor(tbFloat);
+          const frac = tbFloat - tbLo;
           const dPhi = binPhaseDelta[b];
           const cosD = Math.cos(dPhi);
           const sinD = Math.sin(dPhi);
-          oR[tb] += (rr * cosD - ii * sinD) * hm;
-          oI[tb] += (rr * sinD + ii * cosD) * hm;
+          const rotR = (rr * cosD - ii * sinD) * hm;
+          const rotI = (rr * sinD + ii * cosD) * hm;
+          if (tbLo >= 1 && tbLo < half) {
+            const w0 = 1 - frac;
+            oR[tbLo] += rotR * w0;
+            oI[tbLo] += rotI * w0;
+          }
+          const tbHi = tbLo + 1;
+          if (tbHi >= 1 && tbHi < half && frac > 1e-4) {
+            oR[tbHi] += rotR * frac;
+            oI[tbHi] += rotI * frac;
+          }
         }
       }
 
@@ -992,6 +1103,7 @@ function hpssUniversalShift(
     }
 
     prevMidPhase.set(midPhase);
+    prevMidMag.set(midMag);
     prevSynPhase.set(nextSynPhase);
     firstFrame = false;
   }
@@ -1006,8 +1118,8 @@ function hpssUniversalShift(
 }
 
 /**
- * Applies post-shift edits: independent sibilance gain, note gain, fade-in/out,
- * attack speed shaping, and boundary splice crossfades.
+ * Applies post-shift edits: Linkwitz-Riley 4th-order (24 dB/oct) sibilance band gain,
+ * note gain, fade-in/out, attack speed shaping, and boundary splice crossfades.
  */
 function applyPostEditsAndXfade(
   outChannels: Float32Array[],
@@ -1021,21 +1133,47 @@ function applyPostEditsAndXfade(
   const sibGainDb = note.sibilanceGainDb;
   const doSib = Math.abs(sibGainDb) > 0.1;
   const sibTargetGain = dbToGain(sibGainDb);
-  const hpAlpha = Math.exp((-2 * Math.PI * 3600) / sr);
+
+  // LR4 crossover at 2.6 kHz captures both ш/ч (2-3 kHz) and с/ц (>4 kHz) cleanly
+  const fc = 2600;
+  const k = Math.tan((Math.PI * fc) / sr);
+  const k2 = k * k;
+  const denom = 1 + Math.SQRT2 * k + k2;
+  const lpB0 = k2 / denom;
+  const lpB1 = 2 * lpB0;
+  const lpB2 = lpB0;
+  const hpB0 = 1 / denom;
+  const hpB1 = -2 * hpB0;
+  const hpB2 = hpB0;
+  const a1 = (2 * (k2 - 1)) / denom;
+  const a2 = (1 - Math.SQRT2 * k + k2) / denom;
 
   for (let c = 0; c < outChannels.length; c++) {
     const data = outChannels[c];
-    let lpState = 0;
+    // Cascaded 2nd-order Butterworth stages -> LR4 (flat summed magnitude)
+    let lp1x1 = 0, lp1x2 = 0, lp1y1 = 0, lp1y2 = 0;
+    let lp2x1 = 0, lp2x2 = 0, lp2y1 = 0, lp2y2 = 0;
+    let hp1x1 = 0, hp1x2 = 0, hp1y1 = 0, hp1y2 = 0;
+    let hp2x1 = 0, hp2x2 = 0, hp2y1 = 0, hp2y2 = 0;
+
     for (let i = 0; i < totalOut; i++) {
       let s = data[i];
       const u = clamp((i - xfadeSamples) / outLen, 0, 1);
 
       if (doSib) {
-        lpState = (1 - hpAlpha) * s + hpAlpha * lpState;
-        const hi = s - lpState;
+        const l1 = lpB0 * s + lpB1 * lp1x1 + lpB2 * lp1x2 - a1 * lp1y1 - a2 * lp1y2;
+        lp1x2 = lp1x1; lp1x1 = s; lp1y2 = lp1y1; lp1y1 = l1;
+        const low = lpB0 * l1 + lpB1 * lp2x1 + lpB2 * lp2x2 - a1 * lp2y1 - a2 * lp2y2;
+        lp2x2 = lp2x1; lp2x1 = l1; lp2y2 = lp2y1; lp2y1 = low;
+
+        const h1 = hpB0 * s + hpB1 * hp1x1 + hpB2 * hp1x2 - a1 * hp1y1 - a2 * hp1y2;
+        hp1x2 = hp1x1; hp1x1 = s; hp1y2 = hp1y1; hp1y1 = h1;
+        const high = hpB0 * h1 + hpB1 * hp2x1 + hpB2 * hp2x2 - a1 * hp2y1 - a2 * hp2y2;
+        hp2x2 = hp2x1; hp2x1 = h1; hp2y2 = hp2y1; hp2y1 = high;
+
         const sibAmt = clamp(sampleArrayLinear(note.sibilanceMask, u) * 1.4, 0, 1);
         const hiMul = lerp(1, sibTargetGain, sibAmt);
-        s = lpState + hi * hiMul;
+        s = low + high * hiMul;
       }
 
       const envMul = evaluateEditEnvelopeMul(note, u);
@@ -1094,8 +1232,28 @@ export function renderRealNoteSliceRaw(
       return dst;
     });
   } else if (algorithm === 'melodic' && note.confidence >= 0.42) {
-    const usePv = maxDelta > 3.5 || Math.abs(note.formantCents) > 250;
-    if (usePv) {
+    // Smooth crossfade blend between TD-PSOLA and True-Envelope PV eliminates abrupt timbre jumps
+    const absFormant = Math.abs(note.formantCents);
+    const pitchBlend = clamp((maxDelta - 2.6) / 1.8, 0, 1);
+    const formantBlend = clamp((absFormant - 180) / 140, 0, 1);
+    const pvWeight = Math.max(pitchBlend, formantBlend);
+
+    if (pvWeight <= 0.01) {
+      outChannels = tdPsolaShift(
+        channels,
+        mono,
+        padSamples,
+        origLen,
+        outLen,
+        xfadeSamples,
+        sr,
+        note,
+        referenceHz,
+        profileCfg.minHz,
+        profileCfg.maxHz,
+        profileCfg.useSibilanceProtection
+      );
+    } else if (pvWeight >= 0.99) {
       outChannels = cepstralFormantPvShift(
         channels,
         padSamples,
@@ -1111,7 +1269,7 @@ export function renderRealNoteSliceRaw(
         profileCfg.isVocalEnvelope
       );
     } else {
-      outChannels = tdPsolaShift(
+      const psolaCh = tdPsolaShift(
         channels,
         mono,
         padSamples,
@@ -1125,6 +1283,29 @@ export function renderRealNoteSliceRaw(
         profileCfg.maxHz,
         profileCfg.useSibilanceProtection
       );
+      const pvCh = cepstralFormantPvShift(
+        channels,
+        padSamples,
+        origLen,
+        outLen,
+        xfadeSamples,
+        sr,
+        note,
+        referenceHz,
+        profileCfg.minHz,
+        profileCfg.maxHz,
+        profileCfg.useSibilanceProtection,
+        profileCfg.isVocalEnvelope
+      );
+      const wPsola = Math.cos(pvWeight * Math.PI * 0.5);
+      const wPv = Math.sin(pvWeight * Math.PI * 0.5);
+      outChannels = psolaCh.map((arr, c) => {
+        const pvArr = pvCh[c];
+        for (let i = 0; i < arr.length; i++) {
+          arr[i] = arr[i] * wPsola + pvArr[i] * wPv;
+        }
+        return arr;
+      });
     }
   } else if (algorithm === 'universal' && profileCfg.useHpss) {
     outChannels = hpssUniversalShift(channels, mono, padSamples, origLen, outLen, xfadeSamples, sr, note);
@@ -1189,6 +1370,14 @@ export interface PolyClusterRenderRaw {
  * Uses identity phase-locking (Laroche & Dolson) per harmonic peak and spectral-flux transient preservation
  * so piano hammers, guitar plucks, unedited voices, and room ambience stay crisp.
  */
+const MAX_POLY_HARMONICS = 28;
+
+/**
+ * Worker-safe Polyphonic DNA spectral-harmonic phase vocoder for a contiguous cluster of edited chord notes.
+ * Uses 8192-FFT on low-register/piano/bass/guitar clusters, up to 28 adaptive harmonics up to Nyquist,
+ * regularized weighted least-squares (WLS) shared-overtone splitting, sub-bin splat shifting,
+ * stereo-linked identity phase locking, optional formant shaping, and transient preservation.
+ */
 export function renderPolyphonicClusterRaw(
   original: PcmAudioLike,
   clusterNotes: NoteBlob[],
@@ -1205,7 +1394,9 @@ export function renderPolyphonicClusterRaw(
   const inharmB = profileCfg.inharmonicityB;
   const useLinkedStereo = profileCfg.useStereoLinkedPhase && numCh === 2;
 
-  const fftSize = sr >= 40000 ? 4096 : 2048;
+  const hasLowNotes = clusterNotes.some((n) => !n.isGhost && n.origPitch < 54);
+  const needsHighRes = profileCfg.polyFftSize === 8192 || hasLowNotes;
+  const fftSize = sr >= 40000 ? (needsHighRes ? 8192 : 4096) : (needsHighRes ? 4096 : 2048);
   const half = fftSize >> 1;
   const hop = fftSize >> 3;
   const binHz = sr / fftSize;
@@ -1240,22 +1431,29 @@ export function renderPolyphonicClusterRaw(
   const prevMag = new Float32Array(half + 1);
   const midPhase = new Float32Array(half + 1);
   const prevPhase = new Float32Array(half + 1);
-  const claimSum = new Float32Array(half + 1);
+  const maskSum = new Float32Array(half + 1);
+  const wlsDenom = new Float32Array(half + 1);
 
-  const synHarmPhase = new Float32Array(clusterNotes.length * 16);
-  const synHarmInit = new Uint8Array(clusterNotes.length * 16);
+  const needsFormantEnv = clusterNotes.some((n) => !n.isGhost && Math.abs(n.formantCents) > 5);
+  const env = needsFormantEnv ? new Float32Array(half + 1) : null;
+  const smoothLogEnv = needsFormantEnv ? new Float32Array(half + 1) : null;
 
-  // Per-frame active harmonic contributions for proportional shared-harmonic splitting
+  const synHarmPhase = new Float32Array(clusterNotes.length * MAX_POLY_HARMONICS);
+  const synHarmInit = new Uint8Array(clusterNotes.length * MAX_POLY_HARMONICS);
+
+  // Per-frame active harmonic contributions for regularized WLS shared-harmonic splitting
   interface HarmClaim {
     lo: number;
     hi: number;
     centerBin: number;
     bw: number;
     pk: number;
-    targetPk: number;
+    targetPkFloat: number;
     edgeW: number;
+    priorWeight: number;
     dPhi: number;
     gain: number;
+    formantRatio: number;
     eq: number;
     muted: boolean;
   }
@@ -1296,7 +1494,21 @@ export function renderPolyphonicClusterRaw(
       const im = anaI[b];
       midMag[b] = Math.hypot(r, im);
       midPhase[b] = Math.atan2(im, r);
-      claimSum[b] = 0;
+      maskSum[b] = 0;
+      wlsDenom[b] = 0;
+    }
+
+    // Fast smooth envelope only when formant shifting is requested inside polyphonic mode
+    if (env && smoothLogEnv) {
+      const rad = Math.max(8, Math.round(280 / binHz));
+      let running = 0;
+      for (let b = 0; b < Math.min(half + 1, rad); b++) running += midMag[b];
+      for (let b = 0; b <= half; b++) {
+        if (b + rad <= half) running += midMag[b + rad];
+        if (b - rad - 1 >= 0) running -= midMag[b - rad - 1];
+        const cnt = Math.min(half, b + rad) - Math.max(0, b - rad) + 1;
+        env[b] = Math.max(1e-6, running / cnt);
+      }
     }
 
     let flux = 0;
@@ -1310,7 +1522,7 @@ export function renderPolyphonicClusterRaw(
       }
       flux /= half;
     }
-    const isTransient = !firstFrame && avgFlux > 0 && flux > avgFlux * 2.8 && flux > 1e-3;
+    const isTransient = !firstFrame && avgFlux > 0 && flux > avgFlux * 2.7 && flux > 1e-3;
     avgFlux = firstFrame ? flux : avgFlux * 0.85 + flux * 0.15;
     const transientKeep = isTransient ? 0.72 : 0;
     firstFrame = false;
@@ -1318,12 +1530,12 @@ export function renderPolyphonicClusterRaw(
     const frameTimeSec = (outStartIdx + pos + half) / sr;
     claims.length = 0;
 
-    // Pass 1: locate inharmonicity-compensated harmonic peaks & accumulate shared bin claims
+    // Pass 1: locate inharmonicity-compensated harmonic peaks & accumulate WLS shared bin denominators
     for (let ni = 0; ni < clusterNotes.length; ni++) {
       const note = clusterNotes[ni];
       if (note.isGhost) continue;
       if (frameTimeSec < note.origStartSec - 0.02 || frameTimeSec > note.origStartSec + note.origDurationSec + 0.02) {
-        synHarmInit.fill(0, ni * 16, (ni + 1) * 16);
+        synHarmInit.fill(0, ni * MAX_POLY_HARMONICS, (ni + 1) * MAX_POLY_HARMONICS);
         continue;
       }
       const u = clamp((frameTimeSec - note.origStartSec) / Math.max(0.02, note.origDurationSec), 0, 1);
@@ -1336,13 +1548,16 @@ export function renderPolyphonicClusterRaw(
       const origF0 = midiToHz(evaluateOriginalPitch(note, u), referenceHz);
       const deltaSemi = evaluatePitchDelta(note, u);
       const ratio = Math.pow(2, clamp(deltaSemi, -24, 24) / 12);
+      const formantRatio = Math.pow(2, clamp(note.formantCents, -1200, 1200) / 1200);
       const gain = note.muted ? 0 : dbToGain(note.gainDb) * evaluateEditEnvelopeMul(note, u);
+      const envAtU = Math.max(0.08, sampleArrayLinear(note.envelope, u));
+      const noteStrength = Math.max(0.08, note.energy * envAtU);
 
-      for (let h = 1; h <= 16; h++) {
+      for (let h = 1; h <= MAX_POLY_HARMONICS; h++) {
         const fh = inharmB > 0 ? origF0 * h * Math.sqrt(1 + inharmB * h * h) : origF0 * h;
-        if (fh >= sr * 0.44) break;
+        if (fh >= sr * 0.45) break;
         const centerBin = fh / binHz;
-        const bw = Math.max(1.35, 0.85 + h * 0.16);
+        const bw = Math.max(1.35, 0.85 + h * 0.14);
         const peakLo = Math.max(1, Math.floor(centerBin - bw));
         const peakHi = Math.min(half - 1, Math.ceil(centerBin + bw));
         let pk = Math.round(clamp(centerBin, peakLo, peakHi));
@@ -1354,24 +1569,32 @@ export function renderPolyphonicClusterRaw(
           }
         }
 
-        const slot = ni * 16 + (h - 1);
+        const subOff = parabolicBinOffset(midMag, pk, half);
+        const pkSub = pk + subOff;
+        const slot = ni * MAX_POLY_HARMONICS + (h - 1);
         if (!synHarmInit[slot] || isTransient) {
           synHarmPhase[slot] = midPhase[pk];
           synHarmInit[slot] = 1;
         } else {
-          const subOff = parabolicBinOffset(midMag, pk, half);
-          const refOmega = (2 * Math.PI * (pk + subOff)) / fftSize;
+          const refOmega = (2 * Math.PI * pkSub) / fftSize;
           const expected = refOmega * hop;
           const dPhase = wrapPhase(midPhase[pk] - prevPhase[pk] - expected);
           synHarmPhase[slot] = wrapPhase(synHarmPhase[slot] + (expected + dPhase) * ratio);
         }
+
+        // Expected partial strength prior (measured harmonic profile when h<=16, natural 1/h^0.85 tail above)
+        const hPrior = h <= 16 ? Math.max(0.06, note.harmonics[h - 1] ?? 1 / Math.pow(h, 0.8)) : 1 / Math.pow(h, 0.9);
+        const priorWeight = noteStrength * hPrior;
 
         const lo = Math.max(1, Math.floor(centerBin - bw * 2.4));
         const hi = Math.min(half - 1, Math.ceil(centerBin + bw * 2.4));
         const wBase = edgeW * (1 - transientKeep);
         for (let b = lo; b <= hi; b++) {
           const dist = (b - centerBin) / bw;
-          claimSum[b] += Math.exp(-0.5 * dist * dist) * wBase;
+          const g = Math.exp(-0.5 * dist * dist) * wBase;
+          maskSum[b] += g;
+          // WLS squared-prior weighting gives dominant fundamentals cleaner ownership of shared overtones
+          wlsDenom[b] += g * priorWeight * priorWeight;
         }
 
         claims.push({
@@ -1380,43 +1603,68 @@ export function renderPolyphonicClusterRaw(
           centerBin,
           bw,
           pk,
-          targetPk: Math.round(pk * ratio),
+          targetPkFloat: pkSub * ratio,
           edgeW: wBase,
+          priorWeight,
           dPhi: wrapPhase(synHarmPhase[slot] - midPhase[pk]),
           gain,
-          eq: (note.harmonicEq[h - 1] ?? 1) * (globalHarmonicEq[h - 1] ?? 1),
+          formantRatio,
+          eq: h <= 16 ? (note.harmonicEq[h - 1] ?? 1) * (globalHarmonicEq[h - 1] ?? 1) : 1,
           muted: note.muted,
         });
       }
     }
 
-    // Pass 2: proportionally split shared harmonics & rotate BOTH L/R channels by identical phase delta
+    // Pass 2: WLS-weighted splitting of shared harmonics + sub-bin splat + stereo-linked phase rotation
     for (let i = 0; i < claims.length; i++) {
       const cl = claims[i];
       if (cl.muted || cl.gain <= 0.001) continue;
       const cosD = Math.cos(cl.dPhi);
       const sinD = Math.sin(cl.dPhi);
+      const pw2 = cl.priorWeight * cl.priorWeight;
+      const doFormant = env !== null && Math.abs(cl.formantRatio - 1) > 0.004;
+
       for (let b = cl.lo; b <= cl.hi; b++) {
         const dist = (b - cl.centerBin) / cl.bw;
-        const w = Math.exp(-0.5 * dist * dist) * cl.edgeW;
-        if (w <= 1e-4) continue;
-        const totalClaim = claimSum[b];
-        const share = totalClaim > 1 ? w / totalClaim : w;
-        const tb = cl.targetPk + (b - cl.pk);
-        if (tb < 1 || tb >= half) continue;
-        const mul = share * cl.gain * cl.eq;
+        const g = Math.exp(-0.5 * dist * dist) * cl.edgeW;
+        if (g <= 1e-4) continue;
+        const totalMask = maskSum[b];
+        // Blend between direct spatial weight (isolated partial) and WLS prior share (overlapping overtone)
+        const wlsShare = wlsDenom[b] > 1e-10 ? (g * pw2) / wlsDenom[b] : g / Math.max(1, totalMask);
+        const share = totalMask > 1.02 ? Math.min(1, totalMask) * wlsShare : g;
+
+        const tbFloat = cl.targetPkFloat + (b - cl.pk);
+        const tbLo = Math.floor(tbFloat);
+        const frac = tbFloat - tbLo;
+        let formantGain = 1;
+        if (doFormant && env) {
+          const eIdx = clamp(Math.round(tbFloat / cl.formantRatio), 0, half);
+          formantGain = clamp(env[eIdx] / env[b], 0.25, 4.0);
+        }
+        const mul = share * cl.gain * cl.eq * formantGain;
+
         for (let c = 0; c < numCh; c++) {
           const rr = chR[c][b];
           const ii = chI[c][b];
-          outR[c][tb] += (rr * cosD - ii * sinD) * mul;
-          outI[c][tb] += (rr * sinD + ii * cosD) * mul;
+          const rotR = (rr * cosD - ii * sinD) * mul;
+          const rotI = (rr * sinD + ii * cosD) * mul;
+          if (tbLo >= 1 && tbLo < half) {
+            const w0 = 1 - frac;
+            outR[c][tbLo] += rotR * w0;
+            outI[c][tbLo] += rotI * w0;
+          }
+          const tbHi = tbLo + 1;
+          if (tbHi >= 1 && tbHi < half && frac > 1e-4) {
+            outR[c][tbHi] += rotR * frac;
+            outI[c][tbHi] += rotI * frac;
+          }
         }
       }
     }
 
     // Pass 3: add untouched residual (all unedited chord notes, percussion, transients, ambience)
     for (let b = 0; b <= half; b++) {
-      const rm = Math.max(0, 1 - claimSum[b]);
+      const rm = Math.max(0, 1 - maskSum[b]);
       if (rm > 1e-4) {
         for (let c = 0; c < numCh; c++) {
           outR[c][b] += chR[c][b] * rm;
@@ -1621,13 +1869,67 @@ export function renderMixRangeRaw(
     }
   }
 
-  for (let c = 0; c < numCh; c++) {
-    const dst = outChannels[c];
-    for (let i = 0; i < totalLen; i++) {
-      const s = dst[i];
-      if (s > 0.99 || s < -0.99) dst[i] = Math.tanh(s);
-    }
-  }
+  applyTruePeakLimiter(outChannels, sr, 0.985);
 
   return { channels: outChannels, startSec: exactStartSec, sampleRate: sr };
+}
+
+/**
+ * Stereo-linked lookahead soft true-peak limiter with 2x inter-sample peak estimation
+ * (ceiling -0.13 dBTP). Stays bit-transparent whenever peaks remain below ceiling.
+ */
+function applyTruePeakLimiter(channels: Float32Array[], sr: number, ceiling = 0.985): void {
+  const numCh = channels.length;
+  if (numCh === 0) return;
+  const len = channels[0].length;
+  if (len === 0) return;
+
+  // Fast check: stay bit-transparent if no peak approaches the ceiling
+  let maxPeak = 0;
+  for (let c = 0; c < numCh; c++) {
+    const ch = channels[c];
+    for (let i = 0; i < len; i++) {
+      const a = Math.abs(ch[i]);
+      if (a > maxPeak) maxPeak = a;
+    }
+  }
+  if (maxPeak <= ceiling) return;
+
+  const lookahead = Math.max(12, Math.round(0.002 * sr)); // 2 ms lookahead
+  const releaseCoeff = Math.exp(-1 / Math.max(1, 0.045 * sr)); // 45 ms smooth release
+  const attackCoeff = Math.exp(-1 / Math.max(1, 0.0012 * sr)); // 1.2 ms attack
+  const gains = new Float32Array(len);
+  let env = 1;
+
+  for (let i = 0; i < len; i++) {
+    let pk = 0;
+    const end = Math.min(len - 1, i + lookahead);
+    for (let j = i; j <= end; j += 2) {
+      for (let c = 0; c < numCh; c++) {
+        const ch = channels[c];
+        const s0 = Math.abs(ch[j]);
+        if (s0 > pk) pk = s0;
+        // 2x inter-sample peak estimate via midpoint cubic/linear interpolation
+        if (j + 1 < len) {
+          const mid = Math.abs(0.5 * (ch[j] + ch[j + 1]));
+          if (mid > pk) pk = mid;
+        }
+      }
+    }
+    const targetGain = pk > ceiling ? ceiling / pk : 1;
+    if (targetGain < env) {
+      env = targetGain + attackCoeff * (env - targetGain);
+    } else {
+      env = targetGain + releaseCoeff * (env - targetGain);
+    }
+    gains[i] = env;
+  }
+
+  for (let c = 0; c < numCh; c++) {
+    const ch = channels[c];
+    for (let i = 0; i < len; i++) {
+      const s = ch[i] * gains[i];
+      ch[i] = s > ceiling ? ceiling : s < -ceiling ? -ceiling : s;
+    }
+  }
 }

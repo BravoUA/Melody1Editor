@@ -18,6 +18,7 @@ export type DspWorkerRequest =
       type: 'analyze';
       id: number;
       mono: Float32Array;
+      side?: Float32Array;
       sampleRate: number;
       algorithm: AlgorithmType | 'auto';
       referenceHz: number;
@@ -101,7 +102,8 @@ workerSelf.onmessage = async (ev: MessageEvent<DspWorkerRequest>) => {
             workerSelf.postMessage({ type: 'progress', id: msg.id, value });
           }
         },
-        msg.instrumentProfile ?? 'auto'
+        msg.instrumentProfile ?? 'auto',
+        msg.side
       );
       workerSelf.postMessage({ type: 'analyzeDone', id: msg.id, result });
     } catch (err) {

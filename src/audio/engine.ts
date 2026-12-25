@@ -834,108 +834,21 @@ export class MelodyneAudioEngine {
     if (this.originalBuffer) {
       const orig = this.originalBuffer;
       const needsResample = sampleRate > 0 && Math.abs(sampleRate - orig.sampleRate) > 1;
+      // Always render through the unified worker DSP pipeline (includes 8192 poly, True Envelope, HPSS & true-peak limiter)
+      const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass);
       if (!needsResample) {
-        const res = await dspWorkerClient.renderRange(orig, project, bitDepth, bypass);
         return new Blob([res.wavBuffer], { type: 'audio/wav' });
       }
-      const sr = orig.sampleRate;
-      const numCh = Math.min(2, orig.numberOfChannels);
-      const edited = bypass ? [] : project.notes.filter((n) => isNoteEdited(n, project.globalHarmonicEq));
-
-      let renderedBuf: AudioBuffer;
-      if (edited.length === 0) {
-        renderedBuf = orig;
-      } else {
-        const ctx = this.ensureContext();
-        let maxEndSec = orig.duration;
-        for (const n of edited) {
-          if (!n.muted) maxEndSec = Math.max(maxEndSec, n.startSec + n.durationSec + SPLICE_XFADE_SEC);
-        }
-        const totalLen = Math.ceil(maxEndSec * sr);
-        renderedBuf = ctx.createBuffer(numCh, totalLen, sr);
-        const outChannels: Float32Array[] = [];
-        for (let c = 0; c < numCh; c++) {
-          const dst = renderedBuf.getChannelData(c);
-          dst.set(orig.getChannelData(c));
-          outChannels.push(dst);
-        }
-
-        const xfadeSamples = Math.round(SPLICE_XFADE_SEC * sr);
-        const applyDuck = (windows: [number, number][]) => {
-          const merged = mergeIntervals(windows, SPLICE_XFADE_SEC * 2.2);
-          for (const [aSec, bSec] of merged) {
-            const a = Math.round(aSec * sr);
-            const b = Math.round(bSec * sr);
-            for (let i = Math.max(0, a - xfadeSamples); i < Math.min(totalLen, b + xfadeSamples); i++) {
-              let g = 0;
-              if (i < a) {
-                const t = (i - (a - xfadeSamples)) / xfadeSamples;
-                g = 0.5 * (1 + Math.cos(t * Math.PI));
-              } else if (i > b) {
-                const t = (i - b) / xfadeSamples;
-                g = 0.5 * (1 - Math.cos(t * Math.PI));
-              }
-              for (let c = 0; c < numCh; c++) outChannels[c][i] *= g;
-            }
-          }
-        };
-
-        const addClip = (clip: AudioBuffer, startSec: number) => {
-          const startIdx = Math.round(startSec * sr);
-          const clipLen = clip.length;
-          const clipCh = clip.numberOfChannels;
-          for (let c = 0; c < numCh; c++) {
-            const src = clip.getChannelData(c % clipCh);
-            const dst = outChannels[c];
-            for (let i = 0; i < clipLen; i++) {
-              const oi = startIdx + i;
-              if (oi >= 0 && oi < totalLen) dst[oi] += src[i];
-            }
-          }
-        };
-
-        if (project.algorithm.startsWith('polyphonic')) {
-          const clusters = buildPolyClusters(
-            edited,
-            project.globalHarmonicEq,
-            project.algorithm,
-            project.scale.referenceHz,
-            project.instrumentProfile
-          );
-          applyDuck(clusters.map((c) => [c.startSec, c.endSec]));
-          for (const c of clusters) {
-            const res = this.getOrRenderPolyCluster(ctx, c, project);
-            addClip(res.buffer, res.startSec);
-          }
-        } else {
-          applyDuck(edited.map((n) => [n.origStartSec, n.origStartSec + n.origDurationSec]));
-          for (const n of edited) {
-            if (n.muted) continue;
-            const slice = this.getOrRenderSlice(ctx, n, project);
-            addClip(slice.buffer, n.startSec - slice.startOffsetSec);
-          }
-        }
-
-        // Gentle soft-clip guard only if sample exceeds 0.99
-        for (let c = 0; c < numCh; c++) {
-          const dst = outChannels[c];
-          for (let i = 0; i < totalLen; i++) {
-            const s = dst[i];
-            if (s > 0.99 || s < -0.99) dst[i] = Math.tanh(s);
-          }
-        }
-      }
-
-      if (sampleRate > 0 && Math.abs(sampleRate - renderedBuf.sampleRate) > 1) {
-        const offline = new OfflineAudioContext(numCh, Math.ceil(renderedBuf.duration * sampleRate), sampleRate);
-        const s = offline.createBufferSource();
-        s.buffer = renderedBuf;
-        s.connect(offline.destination);
-        s.start(0);
-        const resampled = await offline.startRendering();
-        return encodeAudioBufferToWav(resampled, bitDepth);
-      }
-      return encodeAudioBufferToWav(renderedBuf, bitDepth);
+      const ctx = this.ensureContext();
+      const decoded = await ctx.decodeAudioData(res.wavBuffer.slice(0));
+      const numCh = Math.min(2, decoded.numberOfChannels);
+      const offline = new OfflineAudioContext(numCh, Math.ceil(decoded.duration * sampleRate), sampleRate);
+      const s = offline.createBufferSource();
+      s.buffer = decoded;
+      s.connect(offline.destination);
+      s.start(0);
+      const resampled = await offline.startRendering();
+      return encodeAudioBufferToWav(resampled, bitDepth);
     }
 
     // Synthetic demo session offline render
