@@ -395,6 +395,9 @@ export class MelodyneAudioEngine {
 
   private activeVoices: ScheduledVoice[] = [];
   private auditionVoices: ScheduledVoice[] = [];
+  private realPassGain: GainNode | null = null;
+  private synthPassGain: GainNode | null = null;
+  private clickPassGain: GainNode | null = null;
   private originalBuffer: AudioBuffer | null = null;
 
   private sliceCache = new Map<string, { key: string; buffer: AudioBuffer; startOffsetSec: number }>();
@@ -574,10 +577,35 @@ export class MelodyneAudioEngine {
   }
 
   private stopActiveVoicesOnly(): void {
+    const now = this.ctx?.currentTime ?? 0;
+    const cutBus = (node: GainNode | null) => {
+      if (!node) return;
+      try {
+        node.gain.cancelScheduledValues(now);
+        node.gain.setValueAtTime(0, now);
+        node.disconnect();
+      } catch {
+        /* ignore */
+      }
+    };
+    cutBus(this.realPassGain);
+    cutBus(this.synthPassGain);
+    cutBus(this.clickPassGain);
+    this.realPassGain = null;
+    this.synthPassGain = null;
+    this.clickPassGain = null;
+
     for (const v of this.activeVoices) {
       v.stop();
     }
     this.activeVoices = [];
+  }
+
+  private stopAuditionVoices(): void {
+    for (const v of this.auditionVoices) {
+      v.stop();
+    }
+    this.auditionVoices = [];
   }
 
   private startPass(offsetSec: number): void {
@@ -606,6 +634,26 @@ export class MelodyneAudioEngine {
     this.playOffsetSec = startOffset;
     this.isPlaying = true;
     cfg.nativeHardwareLoop = false;
+
+    if (this.wetGain) {
+      this.wetGain.gain.cancelScheduledValues(ctx.currentTime);
+      this.wetGain.gain.setValueAtTime(0.14, ctx.currentTime);
+    }
+
+    const realBus = ctx.createGain();
+    realBus.gain.setValueAtTime(1.0, ctx.currentTime);
+    realBus.connect(this.realAudioBus);
+    this.realPassGain = realBus;
+
+    const synthBus = ctx.createGain();
+    synthBus.gain.setValueAtTime(1.0, ctx.currentTime);
+    synthBus.connect(this.dryGain);
+    this.synthPassGain = synthBus;
+
+    const clickBus = ctx.createGain();
+    clickBus.gain.setValueAtTime(1.0, ctx.currentTime);
+    if (this.masterGain) clickBus.connect(this.masterGain);
+    this.clickPassGain = clickBus;
 
     if (this.originalBuffer) {
       const orig = this.originalBuffer;
@@ -642,7 +690,7 @@ export class MelodyneAudioEngine {
             continue;
           }
           const rendered = this.getOrRenderPolyCluster(ctx, c, cfg.project);
-          this.scheduleBufferClip(ctx, this.realAudioBus, rendered.buffer, rendered.startSec, now, this.playOffsetSec, endLimit);
+          this.scheduleBufferClip(ctx, realBus, rendered.buffer, rendered.startSec, now, this.playOffsetSec, endLimit);
         }
       } else {
         const duckWindows: [number, number][] = edited.map((n) => [n.origStartSec, n.origStartSec + n.origDurationSec]);
@@ -656,7 +704,7 @@ export class MelodyneAudioEngine {
           const slice = this.getOrRenderSlice(ctx, n, cfg.project);
           this.scheduleBufferClip(
             ctx,
-            this.realAudioBus,
+            realBus,
             slice.buffer,
             n.startSec - slice.startOffsetSec,
             now,
@@ -668,7 +716,7 @@ export class MelodyneAudioEngine {
 
       src.connect(origGain);
       origGain.connect(clickGuard);
-      clickGuard.connect(this.realAudioBus);
+      clickGuard.connect(realBus);
       if (this.playOffsetSec < orig.duration - 0.005) {
         if (canNativeLoop) {
           const hwLoopEnd = Math.min(orig.duration, safeLoopEnd);
@@ -698,7 +746,7 @@ export class MelodyneAudioEngine {
       for (const note of cfg.project.notes) {
         const voice = scheduleSynthNoteOnContext(
           ctx,
-          this.dryGain,
+          synthBus,
           this.noiseBuffer,
           note,
           now,
@@ -714,7 +762,7 @@ export class MelodyneAudioEngine {
     if (cfg.metronome && this.masterGain) {
       const clicks = scheduleMetronome(
         ctx,
-        this.masterGain,
+        clickBus,
         now,
         this.playOffsetSec,
         endLimit,
@@ -819,9 +867,20 @@ export class MelodyneAudioEngine {
   }
 
   public stopPlayback(): void {
+    const savedPos = this.isPlaying ? this.getCurrentTimeSec() : this.playOffsetSec;
     this.clearLoopTimer();
     this.isPlaying = false;
+    this.playOffsetSec = savedPos;
     this.stopActiveVoicesOnly();
+    this.stopAuditionVoices();
+    if (this.wetGain && this.ctx) {
+      try {
+        this.wetGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.wetGain.gain.setValueAtTime(0, this.ctx.currentTime);
+      } catch {
+        /* ignore */
+      }
+    }
     this.loopConfig = null;
   }
 

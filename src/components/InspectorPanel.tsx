@@ -9,6 +9,7 @@ import {
   midiToHz,
   midiToNoteName,
   NOTE_NAMES_SHARP,
+  SCALE_GROUPS,
   SCALES,
   TEMPERAMENTS,
 } from '../audio/musicTheory';
@@ -679,10 +680,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             className="bg-[#15171A] border border-[#353941] rounded px-1.5 py-1 text-xs text-[#E7E9ED] focus:outline-none focus:border-[#E26D28] truncate"
             aria-label="Лад"
           >
-            {SCALES.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.nameUk}
-              </option>
+            {SCALE_GROUPS.map((grp) => (
+              <optgroup key={grp.id} label={grp.labelUk}>
+                {SCALES.filter((s) => s.group === grp.id).map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.nameUk}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
         </div>

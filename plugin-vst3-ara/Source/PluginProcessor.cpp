@@ -67,6 +67,7 @@ MelodyneAudioProcessor::MelodyneAudioProcessor()
 
 MelodyneAudioProcessor::~MelodyneAudioProcessor()
 {
+    aliveFlag->store (false, std::memory_order_release);
     stopTimer();
 }
 
@@ -80,8 +81,28 @@ void MelodyneAudioProcessor::updateTimerRunning()
     }
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    if (mm == nullptr || ! mm->isThisTheMessageThread())
+    if (mm == nullptr)
         return;
+
+    if (! mm->isThisTheMessageThread())
+    {
+        auto alive = aliveFlag;
+        juce::MessageManager::callAsync ([this, alive] {
+            if (! alive->load (std::memory_order_acquire))
+                return;
+            bool active = transferArmed.load (std::memory_order_acquire);
+            if (! active)
+            {
+                const juce::SpinLock::ScopedLockType lock (nonAraLock);
+                active = (pendingRestoredAraBuffer != nullptr);
+            }
+            if (active && ! isTimerRunning())
+                startTimerHz (30);
+            else if (! active && isTimerRunning())
+                stopTimer();
+        });
+        return;
+    }
 
     if (needTimer && ! isTimerRunning())
         startTimerHz (30);
@@ -171,7 +192,7 @@ bool MelodyneAudioProcessor::captureTransferIfArmed (const juce::AudioBuffer<flo
     {
         if (transferRecording.load (std::memory_order_relaxed) && ! transferSeenPlay.load (std::memory_order_relaxed))
             shouldCapture = true;
-        else if (! transferRecording.load (std::memory_order_relaxed) && buffer.getMagnitude (0, n) > 0.001f)
+        else if (! transferRecording.load (std::memory_order_relaxed) && buffer.getMagnitude (0, n) > 0.0001f)
             shouldCapture = true;
     }
 
@@ -241,6 +262,14 @@ void MelodyneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
                 }
             }
         }
+        else
+        {
+            hostPlaying.store (false, std::memory_order_relaxed);
+        }
+    }
+    else
+    {
+        hostPlaying.store (false, std::memory_order_relaxed);
     }
 
 #if JucePlugin_Enable_ARA
@@ -328,43 +357,52 @@ void MelodyneAudioProcessor::drainFifoSamples (bool appendToCapture)
 
 void MelodyneAudioProcessor::startTransfer()
 {
-    transferArmed.store (false, std::memory_order_release);
-    transferRecording.store (false, std::memory_order_release);
-    transferSeenPlay.store (false, std::memory_order_release);
-    drainFifoSamples (false);
+    {
+        const juce::ScopedLock dl (transferDrainLock);
+        transferArmed.store (false, std::memory_order_release);
+        transferRecording.store (false, std::memory_order_release);
+        transferSeenPlay.store (false, std::memory_order_release);
+        drainFifoSamples (false);
 
-    captureL.clear();
-    captureR.clear();
-    liveTransferDurSec.store (0.0, std::memory_order_relaxed);
-    transferSampleRate.store (currentSampleRate > 0.0 ? currentSampleRate : 48000.0, std::memory_order_relaxed);
-    transferChannels.store (2, std::memory_order_relaxed);
-    transferStartSec.store (hostTimeSec.load (std::memory_order_relaxed), std::memory_order_relaxed);
+        captureL.clear();
+        captureR.clear();
+        liveTransferDurSec.store (0.0, std::memory_order_relaxed);
+        transferSampleRate.store (currentSampleRate > 0.0 ? currentSampleRate : 48000.0, std::memory_order_relaxed);
+        transferChannels.store (2, std::memory_order_relaxed);
+        transferStartSec.store (hostTimeSec.load (std::memory_order_relaxed), std::memory_order_relaxed);
 
-    transferArmed.store (true, std::memory_order_release);
+        transferArmed.store (true, std::memory_order_release);
+    }
     updateTimerRunning();
 }
 
 void MelodyneAudioProcessor::stopTransfer()
 {
-    const bool wasArmed = transferArmed.load (std::memory_order_acquire);
-    const bool wasRecording = transferRecording.load (std::memory_order_acquire);
-    if (wasArmed && wasRecording)
-        drainFifoSamples (true);
+    juce::MemoryBlock wav;
+    bool wrote = false;
+    double sr = 48000.0;
+    double durSec = 0.0;
+    int numCh = 2;
+    size_t total = 0;
 
-    transferArmed.store (false, std::memory_order_release);
-    transferRecording.store (false, std::memory_order_release);
-    transferSeenPlay.store (false, std::memory_order_release);
-    drainFifoSamples (false);
-
-    const double sr = transferSampleRate.load (std::memory_order_relaxed);
-    const int numCh = juce::jlimit (1, 2, transferChannels.load (std::memory_order_relaxed));
-    const size_t total = juce::jmin (captureL.size(), captureR.size());
-    const double durSec = sr > 0.0 ? static_cast<double> (total) / sr : 0.0;
-
-    if (durSec > 0.15)
     {
-        juce::MemoryBlock wav;
-        bool wrote = false;
+        const juce::ScopedLock dl (transferDrainLock);
+        const bool wasArmed = transferArmed.load (std::memory_order_acquire);
+        const bool wasRecording = transferRecording.load (std::memory_order_acquire);
+        if (wasArmed && wasRecording)
+            drainFifoSamples (true);
+
+        transferArmed.store (false, std::memory_order_release);
+        transferRecording.store (false, std::memory_order_release);
+        transferSeenPlay.store (false, std::memory_order_release);
+        drainFifoSamples (false);
+
+        sr = transferSampleRate.load (std::memory_order_relaxed);
+        numCh = juce::jlimit (1, 2, transferChannels.load (std::memory_order_relaxed));
+        total = juce::jmin (captureL.size(), captureR.size());
+        durSec = sr > 0.0 ? static_cast<double> (total) / sr : 0.0;
+
+        if (durSec > 0.1)
         {
             juce::WavAudioFormat wavFormat;
             auto memStream = std::make_unique<juce::MemoryOutputStream> (wav, false);
@@ -392,74 +430,84 @@ void MelodyneAudioProcessor::stopTransfer()
             }
         }
 
-        if (wrote && ! wav.isEmpty())
-        {
-            const double startSec = transferStartSec.load (std::memory_order_relaxed);
-            const auto newId = juce::Uuid().toString();
-            const auto cacheDir = getCacheDirectory();
-            const auto outFile = cacheDir.getChildFile (newId + ".wav");
-            const bool savedToDisk = outFile.replaceWithData (wav.getData(), wav.getSize());
-
-            juce::String oldId;
-            {
-                const juce::ScopedLock sl (transferWavLock);
-                capturedWav = std::move (wav);
-                capturedSampleRate = sr;
-                capturedDurationSec = durSec;
-                capturedStartSec = startSec;
-            }
-            {
-                const juce::SpinLock::ScopedLockType lock (nonAraLock);
-                oldId = transferCacheId;
-                transferCacheId = savedToDisk ? newId : juce::String();
-            }
-            if (isSafeCacheId (oldId) && oldId != newId)
-                cacheDir.getChildFile (oldId + ".wav").deleteFile();
-
-            clearEditedAudio (nullptr);
-            setActiveTimelineAlignment (startSec, true);
-            transferHasData.store (true, std::memory_order_release);
-            transferRevision.fetch_add (1, std::memory_order_release);
-        }
+        captureL.clear();
+        captureL.shrink_to_fit();
+        captureR.clear();
+        captureR.shrink_to_fit();
+        liveTransferDurSec.store (0.0, std::memory_order_relaxed);
     }
 
-    captureL.clear();
-    captureL.shrink_to_fit();
-    captureR.clear();
-    captureR.shrink_to_fit();
-    liveTransferDurSec.store (0.0, std::memory_order_relaxed);
+    if (wrote && ! wav.isEmpty())
+    {
+        const double startSec = transferStartSec.load (std::memory_order_relaxed);
+        const auto newId = juce::Uuid().toString();
+        const auto cacheDir = getCacheDirectory();
+        const auto outFile = cacheDir.getChildFile (newId + ".wav");
+        const bool savedToDisk = outFile.replaceWithData (wav.getData(), wav.getSize());
+
+        juce::String oldId;
+        {
+            const juce::ScopedLock sl (transferWavLock);
+            capturedWav = std::move (wav);
+            capturedSampleRate = sr;
+            capturedDurationSec = durSec;
+            capturedStartSec = startSec;
+        }
+        {
+            const juce::SpinLock::ScopedLockType lock (nonAraLock);
+            oldId = transferCacheId;
+            transferCacheId = savedToDisk ? newId : juce::String();
+        }
+        if (isSafeCacheId (oldId) && oldId != newId)
+            cacheDir.getChildFile (oldId + ".wav").deleteFile();
+
+        clearEditedAudio (nullptr);
+        setActiveTimelineAlignment (startSec, true);
+        transferHasData.store (true, std::memory_order_release);
+        transferRevision.fetch_add (1, std::memory_order_release);
+    }
+
     updateTimerRunning();
 }
 
 void MelodyneAudioProcessor::cancelTransfer()
 {
-    transferArmed.store (false, std::memory_order_release);
-    transferRecording.store (false, std::memory_order_release);
-    transferSeenPlay.store (false, std::memory_order_release);
-    drainFifoSamples (false);
-    captureL.clear();
-    captureL.shrink_to_fit();
-    captureR.clear();
-    captureR.shrink_to_fit();
-    liveTransferDurSec.store (0.0, std::memory_order_relaxed);
+    {
+        const juce::ScopedLock dl (transferDrainLock);
+        transferArmed.store (false, std::memory_order_release);
+        transferRecording.store (false, std::memory_order_release);
+        transferSeenPlay.store (false, std::memory_order_release);
+        drainFifoSamples (false);
+        captureL.clear();
+        captureL.shrink_to_fit();
+        captureR.clear();
+        captureR.shrink_to_fit();
+        liveTransferDurSec.store (0.0, std::memory_order_relaxed);
+    }
     updateTimerRunning();
 }
 
 void MelodyneAudioProcessor::drainTransferFifo()
 {
-    const bool armed = transferArmed.load (std::memory_order_acquire);
-    const bool rec = transferRecording.load (std::memory_order_acquire);
-    drainFifoSamples (armed && rec);
-
-    if (armed && rec)
+    bool shouldStop = false;
     {
-        const double dur = liveTransferDurSec.load (std::memory_order_relaxed);
-        const bool stoppedAfterPlay = transferSeenPlay.load (std::memory_order_relaxed)
-                                      && ! hostPlaying.load (std::memory_order_relaxed)
-                                      && dur > 0.2;
-        if (stoppedAfterPlay || dur >= kMaxDurationSec)
-            stopTransfer();
+        const juce::ScopedLock dl (transferDrainLock);
+        const bool armed = transferArmed.load (std::memory_order_acquire);
+        const bool rec = transferRecording.load (std::memory_order_acquire);
+        drainFifoSamples (armed && rec);
+
+        if (armed && rec)
+        {
+            const double dur = liveTransferDurSec.load (std::memory_order_relaxed);
+            const bool stoppedAfterPlay = transferSeenPlay.load (std::memory_order_relaxed)
+                                          && ! hostPlaying.load (std::memory_order_relaxed)
+                                          && dur > 0.2;
+            if (stoppedAfterPlay || dur >= kMaxDurationSec)
+                shouldStop = true;
+        }
     }
+    if (shouldStop)
+        stopTransfer();
 }
 
 TransferStateSnapshot MelodyneAudioProcessor::getTransferState() const noexcept

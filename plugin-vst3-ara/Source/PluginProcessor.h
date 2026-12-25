@@ -154,6 +154,7 @@ private:
     std::atomic<bool> transferHasData { false };
 
     // Message-thread Transfer accumulation & finalized WAV storage
+    mutable juce::CriticalSection transferDrainLock;
     std::vector<float> captureL;
     std::vector<float> captureR;
     mutable juce::CriticalSection transferWavLock;
@@ -172,6 +173,7 @@ private:
     std::atomic<uint64_t> commitSeq { 0 };
     std::atomic<uint64_t> commitPingSeq { 0 };
     std::atomic<bool> commitOk { false };
+    std::shared_ptr<std::atomic<bool>> aliveFlag = std::make_shared<std::atomic<bool>> (true);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MelodyneAudioProcessor)
 };

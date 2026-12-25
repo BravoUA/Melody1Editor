@@ -14,24 +14,131 @@ export const NOTE_NAMES_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#'
 
 export const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
 
+export type ScaleGroupId = 'basic' | 'jazz' | 'tuning' | 'maqam' | 'indian';
+
+export const SCALE_GROUPS: { id: ScaleGroupId; labelUk: string }[] = [
+  { id: 'basic', labelUk: 'Основні' },
+  { id: 'jazz', labelUk: 'Лади, джаз і блюз' },
+  { id: 'tuning', labelUk: 'Строї' },
+  { id: 'maqam', labelUk: 'Маками (Maqam)' },
+  { id: 'indian', labelUk: 'Індійські (Hindustani / Carnatic)' },
+];
+
 export interface ScaleDefinition {
   id: ScaleId;
   nameUk: string;
   shortUk: string;
   intervals: number[];
+  group: ScaleGroupId;
+  /** Optional microtonal cent offsets relative to 12-TET for each pitch class above scale.root (length 12). Applied when temperament is 'equal'. */
+  centsOffsets?: readonly number[];
 }
 
+const JUST_MAJOR_CENTS = [0, 11.7, 3.9, 15.6, -13.7, -2.0, -9.8, 2.0, 13.7, -15.6, -3.9, -11.7] as const;
+const JUST_MINOR_CENTS = [0, 11.7, 3.9, 15.6, -13.7, -2.0, -9.8, 2.0, 13.7, -15.6, 17.6, -11.7] as const;
+const PYTHAGOREAN_CENTS = [0, -9.8, 3.9, -5.9, 7.8, -2.0, -11.7, 2.0, -7.8, 5.9, -3.9, 9.8] as const;
+const CARNATIC_CENTS = [0, 11.7, 3.9, 15.6, -13.7, -2.0, -9.8, 2.0, 13.7, -15.6, -3.9, -11.7] as const;
+
 export const SCALES: ScaleDefinition[] = [
-  { id: 'major', nameUk: 'Мажор (іонійський)', shortUk: 'маж', intervals: [0, 2, 4, 5, 7, 9, 11] },
-  { id: 'minor', nameUk: 'Натуральний мінор', shortUk: 'мін', intervals: [0, 2, 3, 5, 7, 8, 10] },
-  { id: 'harmonic-minor', nameUk: 'Гармонійний мінор', shortUk: 'гарм. мін', intervals: [0, 2, 3, 5, 7, 8, 11] },
-  { id: 'dorian', nameUk: 'Дорійський', shortUk: 'дор', intervals: [0, 2, 3, 5, 7, 9, 10] },
-  { id: 'mixolydian', nameUk: 'Міксолідійський', shortUk: 'міксо', intervals: [0, 2, 4, 5, 7, 9, 10] },
-  { id: 'pentatonic-major', nameUk: 'Мажорна пентатоніка', shortUk: 'пент+', intervals: [0, 2, 4, 7, 9] },
-  { id: 'pentatonic-minor', nameUk: 'Мінорна пентатоніка', shortUk: 'пент-', intervals: [0, 3, 5, 7, 10] },
-  { id: 'blues', nameUk: 'Блюзова', shortUk: 'блюз', intervals: [0, 3, 5, 6, 7, 10] },
-  { id: 'chromatic', nameUk: 'Хроматична', shortUk: 'хром', intervals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] },
-  { id: 'custom', nameUk: 'Власний лад', shortUk: 'власн', intervals: [0, 2, 4, 5, 7, 9, 11] },
+  // Basic
+  { id: 'custom', nameUk: 'Власний лад (User Scale)', shortUk: 'власн', intervals: [0, 2, 4, 5, 7, 9, 11], group: 'basic' },
+  { id: 'chromatic', nameUk: 'Хроматична', shortUk: 'хром', intervals: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], group: 'basic' },
+  { id: 'major', nameUk: 'Мажор (Major)', shortUk: 'маж', intervals: [0, 2, 4, 5, 7, 9, 11], group: 'basic' },
+  { id: 'minor', nameUk: 'Натуральний мінор', shortUk: 'мін', intervals: [0, 2, 3, 5, 7, 8, 10], group: 'basic' },
+  { id: 'harmonic-minor', nameUk: 'Гармонійний мінор', shortUk: 'гарм. мін', intervals: [0, 2, 3, 5, 7, 8, 11], group: 'basic' },
+  { id: 'melodic-minor-asc', nameUk: 'Мелодійний мінор (висх.)', shortUk: 'мел.↑', intervals: [0, 2, 3, 5, 7, 9, 11], group: 'basic' },
+  { id: 'melodic-minor-both', nameUk: 'Мелодійний мінор (висх. і низх.)', shortUk: 'мел.↕', intervals: [0, 2, 3, 5, 7, 8, 9, 10, 11], group: 'basic' },
+  { id: 'major-justonic', nameUk: 'Major Justonic (чистий)', shortUk: 'маж.J', intervals: [0, 2, 4, 5, 7, 9, 11], group: 'basic', centsOffsets: JUST_MAJOR_CENTS },
+  { id: 'minor-justonic', nameUk: 'Minor Justonic (чистий)', shortUk: 'мін.J', intervals: [0, 2, 3, 5, 7, 8, 10], group: 'basic', centsOffsets: JUST_MINOR_CENTS },
+
+  // Modes, Jazz & Blues
+  { id: 'dorian', nameUk: 'Дорійський (Dorian)', shortUk: 'дор', intervals: [0, 2, 3, 5, 7, 9, 10], group: 'jazz' },
+  { id: 'mixolydian', nameUk: 'Міксолідійський (Mixolydian)', shortUk: 'міксо', intervals: [0, 2, 4, 5, 7, 9, 10], group: 'jazz' },
+  { id: 'blues', nameUk: 'Блюзова (Blues)', shortUk: 'блюз', intervals: [0, 3, 5, 6, 7, 10], group: 'jazz' },
+  { id: 'phrygian', nameUk: 'Фригійський (Phrygian)', shortUk: 'фриг', intervals: [0, 1, 3, 5, 7, 8, 10], group: 'jazz' },
+  { id: 'locrian', nameUk: 'Локрійський (Locrian)', shortUk: 'локр', intervals: [0, 1, 3, 5, 6, 8, 10], group: 'jazz' },
+  { id: 'lydian', nameUk: 'Лідійський (Lydian)', shortUk: 'лід', intervals: [0, 2, 4, 6, 7, 9, 11], group: 'jazz' },
+  { id: 'whole-tone', nameUk: 'Цілотонова (Whole Tone)', shortUk: 'цілот', intervals: [0, 2, 4, 6, 8, 10], group: 'jazz' },
+  { id: 'diminished-wh', nameUk: 'Зменшена (W-H)', shortUk: 'зм.W-H', intervals: [0, 2, 3, 5, 6, 8, 9, 11], group: 'jazz' },
+  { id: 'diminished-hw', nameUk: 'Зменшена (H-W)', shortUk: 'зм.H-W', intervals: [0, 1, 3, 4, 6, 7, 9, 10], group: 'jazz' },
+  { id: 'bebop', nameUk: 'Бібоп (Bebop)', shortUk: 'бібоп', intervals: [0, 2, 4, 5, 7, 9, 10, 11], group: 'jazz' },
+  { id: 'pentatonic-major', nameUk: 'Мажорна пентатоніка', shortUk: 'пент+', intervals: [0, 2, 4, 7, 9], group: 'jazz' },
+  { id: 'pentatonic-minor', nameUk: 'Мінорна пентатоніка', shortUk: 'пент-', intervals: [0, 3, 5, 7, 10], group: 'jazz' },
+  { id: 'pentatonic-major-b3', nameUk: 'Мажорна пентатоніка з b3', shortUk: 'пент+b3', intervals: [0, 2, 3, 4, 7, 9], group: 'jazz' },
+  { id: 'pentatonic-minor-blues', nameUk: 'Мінорна пентатоніка + блюз', shortUk: 'пент-B', intervals: [0, 3, 5, 6, 7, 10], group: 'jazz' },
+  { id: 'bebop-blues', nameUk: 'Бібоп + блюз (Bebop + Blues)', shortUk: 'біб+бл', intervals: [0, 2, 3, 4, 5, 6, 7, 9, 10, 11], group: 'jazz' },
+
+  // Historical Tuning
+  { id: 'pythagorean', nameUk: 'Піфагорів стрій (Pythagorean)', shortUk: 'піфаг', intervals: [0, 2, 4, 5, 7, 9, 11], group: 'tuning', centsOffsets: PYTHAGOREAN_CENTS },
+
+  // Arabic Maqamat (with quarter-tone microtonal offsets)
+  {
+    id: 'maqam-rast',
+    nameUk: 'Maqam Rast (Rast-Rast)',
+    shortUk: 'Раст',
+    intervals: [0, 2, 4, 5, 7, 9, 11],
+    group: 'maqam',
+    centsOffsets: [0, 0, 0, 0, -50, 0, 0, 0, 0, 0, 0, -50],
+  },
+  {
+    id: 'maqam-saba',
+    nameUk: 'Maqam Saba',
+    shortUk: 'Саба',
+    intervals: [0, 2, 3, 4, 7, 8, 10],
+    group: 'maqam',
+    centsOffsets: [0, 0, -50, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  },
+  {
+    id: 'maqam-bayati',
+    nameUk: 'Maqam Bayati',
+    shortUk: 'Баяті',
+    intervals: [0, 2, 3, 5, 7, 8, 10],
+    group: 'maqam',
+    centsOffsets: [0, 0, -50, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  },
+  {
+    id: 'maqam-nahawand',
+    nameUk: 'Maqam Nahawand',
+    shortUk: 'Нахав',
+    intervals: [0, 2, 3, 5, 7, 8, 11],
+    group: 'maqam',
+  },
+  {
+    id: 'maqam-hijaz',
+    nameUk: 'Maqam Hijaz',
+    shortUk: 'Хіджаз',
+    intervals: [0, 1, 4, 5, 7, 8, 10],
+    group: 'maqam',
+  },
+  {
+    id: 'maqam-kurd',
+    nameUk: 'Maqam Kurd',
+    shortUk: 'Курд',
+    intervals: [0, 1, 3, 5, 7, 8, 10],
+    group: 'maqam',
+  },
+  {
+    id: 'maqam-huzam',
+    nameUk: 'Maqam Huzam',
+    shortUk: 'Хузам',
+    intervals: [0, 2, 4, 5, 8, 9, 11],
+    group: 'maqam',
+    centsOffsets: [0, 0, -50, 0, -50, -50, 0, 0, -50, -50, 0, -50],
+  },
+
+  // Indian Thaats & Melakarta equivalents (Hindustani & Carnatic)
+  { id: 'bilawal-hindustani', nameUk: 'Bilawal (Hindustani)', shortUk: 'Білав.H', intervals: [0, 2, 4, 5, 7, 9, 11], group: 'indian' },
+  { id: 'bilawal-carnatic', nameUk: 'Bilawal (Carnatic)', shortUk: 'Білав.C', intervals: [0, 2, 4, 5, 7, 9, 11], group: 'indian', centsOffsets: CARNATIC_CENTS },
+  { id: 'kafi-hindustani', nameUk: 'Kafi (Hindustani)', shortUk: 'Кафі.H', intervals: [0, 2, 3, 5, 7, 9, 10], group: 'indian' },
+  { id: 'kafi-carnatic', nameUk: 'Kafi (Carnatic)', shortUk: 'Кафі.C', intervals: [0, 2, 3, 5, 7, 9, 10], group: 'indian', centsOffsets: CARNATIC_CENTS },
+  { id: 'bhairavi-hindustani', nameUk: 'Bhairavi (Hindustani)', shortUk: 'Бхайр.H', intervals: [0, 1, 3, 5, 7, 8, 10], group: 'indian' },
+  { id: 'bhairavi-carnatic', nameUk: 'Bhairavi (Carnatic)', shortUk: 'Бхайр.C', intervals: [0, 2, 3, 5, 7, 8, 10], group: 'indian', centsOffsets: CARNATIC_CENTS },
+  { id: 'kalyan-hindustani', nameUk: 'Kalyan (Hindustani)', shortUk: 'Кальян.H', intervals: [0, 2, 4, 6, 7, 9, 11], group: 'indian' },
+  { id: 'kalyan-carnatic', nameUk: 'Kalyan (Carnatic)', shortUk: 'Кальян.C', intervals: [0, 2, 4, 6, 7, 9, 11], group: 'indian', centsOffsets: CARNATIC_CENTS },
+  { id: 'khamaj-hindustani', nameUk: 'Khamaj (Hindustani)', shortUk: 'Кхамадж.H', intervals: [0, 2, 4, 5, 7, 9, 10], group: 'indian' },
+  { id: 'khamaj-carnatic', nameUk: 'Khamaj (Carnatic)', shortUk: 'Кхамадж.C', intervals: [0, 2, 4, 5, 7, 9, 10], group: 'indian', centsOffsets: CARNATIC_CENTS },
+  { id: 'asavari-hindustani', nameUk: 'Asavari (Hindustani)', shortUk: 'Асав.H', intervals: [0, 2, 3, 5, 7, 8, 10], group: 'indian' },
+  { id: 'asavari-carnatic', nameUk: 'Asavari (Carnatic)', shortUk: 'Асав.C', intervals: [0, 2, 3, 5, 7, 8, 10], group: 'indian', centsOffsets: CARNATIC_CENTS },
 ];
 
 export interface TemperamentDefinition {
@@ -71,11 +178,14 @@ export const TEMPERAMENTS: TemperamentDefinition[] = [
 ];
 
 export function getTemperamentOffsetCents(midi: number, scale: ScaleConfig): number {
+  const rel = ((Math.round(midi) - scale.root) % 12 + 12) % 12;
   const id = scale.temperament ?? 'equal';
-  if (id === 'equal') return 0;
+  if (id === 'equal') {
+    const def = SCALES.find((s) => s.id === scale.scaleId);
+    return def?.centsOffsets?.[rel] ?? 0;
+  }
   const tpl = TEMPERAMENTS.find((t) => t.id === id);
   if (!tpl) return 0;
-  const rel = ((Math.round(midi) - scale.root) % 12 + 12) % 12;
   return tpl.offsetsCents[rel] ?? 0;
 }
 
@@ -166,15 +276,15 @@ export function snapMidiToScale(midi: number, scale: ScaleConfig): number {
   for (let m = base - 12; m <= base + 12; m++) {
     const pc = ((m - scale.root) % 12 + 12) % 12;
     if (intervals.includes(pc)) {
-      const dist = Math.abs(m - midi);
+      const target = m + getTemperamentOffsetCents(m, scale) / 100;
+      const dist = Math.abs(target - midi);
       if (dist < bestDist) {
         bestDist = dist;
-        best = m;
+        best = target;
       }
     }
   }
-  const tempOffset = getTemperamentOffsetCents(best, scale) / 100;
-  return best + tempOffset;
+  return best;
 }
 
 export function snapMidiToChord(midi: number, chord: ChordEvent | undefined): number {

@@ -277,6 +277,7 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [playheadSec, setPlayheadSec] = useState(0);
   const playheadRef = useRef(0);
+  const playStartAnchorRef = useRef(0);
   const [loopEnabled, setLoopEnabled] = useState(() => !isJuceHost());
   const [loopStartSec, setLoopStartSec] = useState(0);
   const [loopEndSec, setLoopEndSec] = useState(() => (isJuceHost() ? 16 : beatToSec(16, 92)));
@@ -319,15 +320,38 @@ export default function App() {
     return () => window.removeEventListener('mousedown', onDown);
   }, []);
 
+  // Guarantee playback stops if component unmounts
+  useEffect(() => {
+    return () => {
+      engineRef.current?.stopPlayback();
+    };
+  }, []);
+
   // Playback engine controls
   const stopPlayback = useCallback((resetToZero = false) => {
     engineRef.current?.stopPlayback();
     setIsPlaying(false);
     if (resetToZero) {
+      playStartAnchorRef.current = 0;
       playheadRef.current = 0;
       setPlayheadSec(0);
     } else {
       setPlayheadSec(playheadRef.current);
+    }
+  }, []);
+
+  const stopToAnchor = useCallback(() => {
+    const cur = playheadRef.current;
+    const anchor = playStartAnchorRef.current;
+    engineRef.current?.stopPlayback();
+    setIsPlaying(false);
+    if (Math.abs(cur - anchor) > 0.05) {
+      playheadRef.current = anchor;
+      setPlayheadSec(anchor);
+    } else {
+      playStartAnchorRef.current = 0;
+      playheadRef.current = 0;
+      setPlayheadSec(0);
     }
   }, []);
 
@@ -360,8 +384,9 @@ export default function App() {
           playheadRef.current = wrappedSec;
         },
         onEnded: () => {
-          playheadRef.current = 0;
-          setPlayheadSec(0);
+          const anchor = playStartAnchorRef.current;
+          playheadRef.current = anchor;
+          setPlayheadSec(anchor);
           setIsPlaying(false);
         },
       });
@@ -1596,6 +1621,8 @@ export default function App() {
 
   const lastAraSigRef = useRef('0');
   const lastTransferRevRef = useRef('0');
+  const araRetryAfterRef = useRef(0);
+  const transferRetryAfterRef = useRef(0);
   const hasTransferLoadedRef = useRef(false);
   const restoredSavedProjectRef = useRef(false);
   const loadingHostAudioRef = useRef(false);
@@ -1730,16 +1757,21 @@ export default function App() {
         }
 
         // 1. New or restored Transfer capture from DAW
-        if (snap.hasTransfer && snap.transferRevision !== lastTransferRevRef.current && !loadingHostAudioRef.current) {
+        if (
+          snap.hasTransfer &&
+          snap.transferRevision !== lastTransferRevRef.current &&
+          Date.now() >= transferRetryAfterRef.current &&
+          !loadingHostAudioRef.current
+        ) {
           loadingHostAudioRef.current = true;
-          lastTransferRevRef.current = snap.transferRevision;
-          hasTransferLoadedRef.current = true;
           try {
             setAnalysisProgress({ label: 'Отримання захоплення Transfer…', value: 0.05 });
             const rawWav = await fetchHostAudio('transfer', snap.transferRevision);
             if (disposed) return;
             const buffer = await engineRef.current!.decodeFile(rawWav);
             if (disposed) return;
+            lastTransferRevRef.current = snap.transferRevision;
+            hasTransferLoadedRef.current = true;
             await s.runAnalysis(buffer, 'auto', 'Захоплення з DAW', 'uploaded');
             if ((snap.hasHostTempo ?? true) && snap.bpm >= 40 && snap.bpm <= 240) {
               skipNextAutoSyncRef.current = true;
@@ -1754,8 +1786,9 @@ export default function App() {
               await restoreSavedIfPresent(hasEdited);
             }
           } catch {
+            transferRetryAfterRef.current = Date.now() + 1500;
             setAnalysisProgress(null);
-            s.showToast('Не вдалося завантажити аудіо після Transfer.');
+            s.showToast('Не вдалося завантажити аудіо після Transfer. Повторюю спробу…');
           } finally {
             loadingHostAudioRef.current = false;
           }
@@ -1767,17 +1800,18 @@ export default function App() {
           snap.araSignature &&
           snap.araSignature !== '0' &&
           snap.araSignature !== lastAraSigRef.current &&
+          Date.now() >= araRetryAfterRef.current &&
           !hasTransferLoadedRef.current &&
           !loadingHostAudioRef.current
         ) {
           loadingHostAudioRef.current = true;
-          lastAraSigRef.current = snap.araSignature;
           try {
             setAnalysisProgress({ label: `Отримання ARA2: ${snap.araName || 'кліп'}…`, value: 0.05 });
             const rawWav = await fetchHostAudio('ara', snap.araSignature);
             if (disposed) return;
             const buffer = await engineRef.current!.decodeFile(rawWav);
             if (disposed) return;
+            lastAraSigRef.current = snap.araSignature;
             await s.runAnalysis(buffer, 'auto', snap.araName || 'ARA Audio', 'uploaded');
             if ((snap.hasHostTempo ?? true) && snap.bpm >= 40 && snap.bpm <= 240) {
               skipNextAutoSyncRef.current = true;
@@ -1792,8 +1826,9 @@ export default function App() {
               await restoreSavedIfPresent(hasEdited);
             }
           } catch {
+            araRetryAfterRef.current = Date.now() + 1500;
             setAnalysisProgress(null);
-            s.showToast('Не вдалося завантажити аудіо з ARA2.');
+            s.showToast('Не вдалося завантажити аудіо з ARA2. Повторюю спробу…');
           } finally {
             loadingHostAudioRef.current = false;
           }
@@ -1941,14 +1976,14 @@ export default function App() {
       />
 
       {/* TOP BAR: 3 balanced zones (Menus — Transport — Macros & Export) */}
-      <header className="h-11 shrink-0 bg-[#1D2024] border-b border-[#111316] px-3 flex items-center justify-between gap-4 z-30">
+      <header className="h-11 shrink-0 bg-[#1D2024] border-b border-[#111316] px-2.5 flex items-center justify-between gap-2 z-30">
         {/* Left Zone: Brand wordmark + Menus */}
-        <div className="flex items-center gap-4 min-w-0" data-menu-root>
-          <span className="text-sm font-bold tracking-tight text-white whitespace-nowrap shrink-0">
+        <div className="flex items-center gap-2 min-w-0 shrink" data-menu-root>
+          <span className="hidden xl:inline text-sm font-bold tracking-tight text-white whitespace-nowrap shrink-0">
             Melodyne
           </span>
 
-          <nav className="flex items-center gap-1 text-xs">
+          <nav className="flex items-center gap-0.5 text-[11px] xl:text-xs">
             {/* Файл */}
             <div className="relative">
               <button
@@ -2223,16 +2258,17 @@ export default function App() {
         </div>
 
         {/* Center Zone: Transport + LCD Counter + BPM */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <div className="flex items-center bg-[#15171A] border border-[#32363D] rounded p-0.5 gap-0.5">
             <button
               type="button"
               onClick={() => {
+                playStartAnchorRef.current = 0;
                 playheadRef.current = 0;
                 setPlayheadSec(0);
                 if (isPlaying) startPlaybackAt(0);
               }}
-              className="p-1.5 text-[#C2C8D2] hover:text-white hover:bg-[#2A2D33] rounded"
+              className="p-1 text-[#C2C8D2] hover:text-white hover:bg-[#2A2D33] rounded"
               title="На початок"
             >
               <SkipBack className="w-3.5 h-3.5" />
@@ -2240,7 +2276,7 @@ export default function App() {
             <button
               type="button"
               onClick={togglePlay}
-              className={`p-1.5 rounded transition-colors ${
+              className={`p-1 rounded transition-colors ${
                 isPlaying ? 'bg-[#E26D28] text-white' : 'text-[#E7E9ED] hover:bg-[#2A2D33]'
               }`}
               title={isPlaying ? 'Пауза (Space)' : 'Відтворити (Space)'}
@@ -2249,16 +2285,16 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => stopPlayback(true)}
-              className="p-1.5 text-[#C2C8D2] hover:text-white hover:bg-[#2A2D33] rounded"
-              title="Стоп"
+              onClick={stopToAnchor}
+              className="p-1 text-[#C2C8D2] hover:text-white hover:bg-[#2A2D33] rounded"
+              title="Стоп (повернення до точки старту; повторно — на 0:00)"
             >
               <Square className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
               onClick={() => setLoopEnabled((v) => !v)}
-              className={`p-1.5 rounded transition-colors ${
+              className={`p-1 rounded transition-colors ${
                 loopEnabled ? 'text-[#F28A46] bg-[#302723]' : 'text-[#8C939E] hover:text-white hover:bg-[#2A2D33]'
               }`}
               title="Цикл (L)"
@@ -2268,7 +2304,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void toggleRecording()}
-              className={`p-1.5 rounded transition-colors ${
+              className={`p-1 rounded transition-colors ${
                 isRecording ? 'bg-[#C9362B] text-white' : 'text-[#C96B63] hover:text-[#FF7F73] hover:bg-[#2A2D33]'
               }`}
               title={isRecording ? 'Зупинити запис' : 'Запис з мікрофона'}
@@ -2282,7 +2318,7 @@ export default function App() {
             ref={lcdRef}
             type="button"
             onClick={() => setTimeDisplay((m) => (m === 'bars' ? 'time' : 'bars'))}
-            className="w-24 h-7 bg-[#121417] border border-[#32363D] rounded px-2 font-mono tabular-nums text-xs font-medium text-[#ECEFF4] hover:border-[#4E5460] text-center"
+            className="w-[84px] xl:w-24 h-7 bg-[#121417] border border-[#32363D] rounded px-1.5 font-mono tabular-nums text-[11px] xl:text-xs font-medium text-[#ECEFF4] hover:border-[#4E5460] text-center"
             title="Натисніть, щоб перемкнути такти / секунди"
           >
             {isRecording
@@ -2293,7 +2329,7 @@ export default function App() {
           </button>
 
           {/* Tempo, Tempo Map & Time Signature */}
-          <div className="relative hidden md:flex items-center bg-[#121417] border border-[#32363D] rounded h-7 px-2 gap-1.5 text-[11px] font-mono tabular-nums" data-menu-root>
+          <div className="relative hidden md:flex items-center bg-[#121417] border border-[#32363D] rounded h-7 px-1.5 gap-1 text-[11px] font-mono tabular-nums" data-menu-root>
             <input
               type="number"
               min={40}
@@ -2311,21 +2347,23 @@ export default function App() {
                       : detectChordsFromNotes(prev.notes, bpm, prev.durationSec, prev.timeSigNum, prev.beatPhaseSec ?? 0),
                 }));
               }}
-              className="w-10 bg-transparent text-[#ECEFF4] text-right focus:outline-none"
+              className="w-8 bg-transparent text-[#ECEFF4] text-right focus:outline-none"
               aria-label="Темп BPM"
             />
-            <span className="text-[#7E8591]">BPM</span>
+            <span className="hidden xl:inline text-[#7E8591]">BPM</span>
             <button
               type="button"
               onClick={() => setShowTempoMap((v) => !v)}
-              className={`px-1.5 py-0.5 rounded text-[10px] font-sans transition-colors ${
+              className={`px-1 py-0.5 rounded text-[10px] font-sans transition-colors ${
                 showTempoMap || (project.tempoMap?.length ?? 0) > 0
                   ? 'bg-[#302723] text-[#F28A46]'
                   : 'text-[#8C939E] hover:text-white hover:bg-[#23262B]'
               }`}
               title="Карта змінного темпу (Tempo Map)"
             >
-              Карта{(project.tempoMap?.length ?? 0) > 0 ? ` (${project.tempoMap!.length})` : ''}
+              <span className="hidden xl:inline">Карта</span>
+              <span className="xl:hidden">~</span>
+              {(project.tempoMap?.length ?? 0) > 0 ? `(${project.tempoMap!.length})` : ''}
             </button>
             <span className="text-[#3B4048]">|</span>
             <select
@@ -2379,12 +2417,12 @@ export default function App() {
         </div>
 
         {/* Right Zone: Macros + Primary Export */}
-        <div className="flex items-center gap-2 shrink-0" data-menu-root>
+        <div className="flex items-center gap-1.5 shrink-0" data-menu-root>
           <div className="hidden lg:flex items-center bg-[#15171A] border border-[#32363D] rounded p-0.5 gap-0.5 text-[11px]">
             <button
               type="button"
               onClick={() => setActiveMacro((m) => (m === 'pitch' ? null : 'pitch'))}
-              className={`px-2 py-1 rounded whitespace-nowrap transition-colors ${
+              className={`px-1.5 xl:px-2 py-1 rounded whitespace-nowrap transition-colors ${
                 activeMacro === 'pitch' ? 'bg-[#32363D] text-white' : 'text-[#C2C8D2] hover:text-white'
               }`}
               title="Макрос корекції висоти"
@@ -2394,23 +2432,23 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveMacro((m) => (m === 'time' ? null : 'time'))}
-              className={`px-2 py-1 rounded whitespace-nowrap flex items-center gap-1 transition-colors ${
+              className={`px-1.5 xl:px-2 py-1 rounded whitespace-nowrap flex items-center gap-1 transition-colors ${
                 activeMacro === 'time' ? 'bg-[#32363D] text-white' : 'text-[#C2C8D2] hover:text-white'
               }`}
               title="Макрос квантизації ритму"
             >
-              <Clock className="w-3 h-3" />
+              <Clock className="w-3 h-3 hidden xl:inline" />
               <span>Ритм</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveMacro((m) => (m === 'level' ? null : 'level'))}
-              className={`px-2 py-1 rounded whitespace-nowrap flex items-center gap-1 transition-colors ${
+              className={`px-1.5 xl:px-2 py-1 rounded whitespace-nowrap flex items-center gap-1 transition-colors ${
                 activeMacro === 'level' ? 'bg-[#32363D] text-white' : 'text-[#C2C8D2] hover:text-white'
               }`}
               title="Макрос вирівнювання гучності"
             >
-              <SlidersHorizontal className="w-3 h-3" />
+              <SlidersHorizontal className="w-3 h-3 hidden xl:inline" />
               <span>Рівень</span>
             </button>
           </div>
@@ -2431,7 +2469,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void toggleDawTransfer()}
-                className={`h-7 px-2.5 text-xs font-medium rounded border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                className={`h-7 px-2 text-[11px] xl:text-xs font-medium rounded border flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
                   hostInfo.transferArmed
                     ? 'bg-[#C9362B] border-[#E04F44] text-white'
                     : 'bg-[#15171A] border-[#4E5562] text-[#E7E9ED] hover:bg-[#2A2D33]'
@@ -2443,14 +2481,14 @@ export default function App() {
                   {hostInfo.transferRecording
                     ? `Стоп ${formatTimecode(hostInfo.transferSec).slice(0, 5)}`
                     : hostInfo.transferArmed
-                    ? 'Очікую Play…'
+                    ? 'Play…'
                     : 'Transfer'}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => setAutoSync((v) => !v)}
-                className={`h-7 px-2 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                className={`h-7 px-1.5 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
                   autoSync
                     ? 'bg-[#302723] border-[#E26D28] text-[#F28A46]'
                     : 'bg-[#15171A] border-[#32363D] text-[#9EA5B0] hover:text-white'
@@ -2464,7 +2502,7 @@ export default function App() {
                 type="button"
                 aria-disabled={syncingDaw || project.notes.length === 0}
                 onClick={() => void syncToDaw({ forceFull: false, silent: false })}
-                className={`h-7 px-3 text-xs font-medium bg-[#32363D] hover:bg-[#3F454F] border border-[#4E5562] text-white rounded transition-colors whitespace-nowrap shrink-0 ${
+                className={`h-7 px-2 xl:px-3 text-[11px] xl:text-xs font-medium bg-[#32363D] hover:bg-[#3F454F] border border-[#4E5562] text-white rounded transition-colors whitespace-nowrap shrink-0 ${
                   syncingDaw || project.notes.length === 0 ? 'opacity-55' : ''
                 }`}
                 title={
@@ -2475,11 +2513,16 @@ export default function App() {
                       : 'Передати відредаговане аудіо в DAW'
                 }
               >
-                {syncingDaw && analysisProgress
-                  ? `Рендер ${Math.round(analysisProgress.value * 100)}%`
-                  : syncingDaw
-                    ? 'Передача…'
-                    : 'Застосувати в DAW'}
+                {syncingDaw && analysisProgress ? (
+                  `Рендер ${Math.round(analysisProgress.value * 100)}%`
+                ) : syncingDaw ? (
+                  'Передача…'
+                ) : (
+                  <>
+                    <span className="hidden xl:inline">Застосувати в DAW</span>
+                    <span className="xl:hidden">У DAW</span>
+                  </>
+                )}
               </button>
             </>
           )}
@@ -2487,7 +2530,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setShowExport(true)}
-            className="h-7 px-3 text-xs font-medium bg-[#E26D28] hover:bg-[#EB7B36] text-white rounded transition-colors whitespace-nowrap shrink-0"
+            className="h-7 px-2.5 text-[11px] xl:text-xs font-medium bg-[#E26D28] hover:bg-[#EB7B36] text-white rounded transition-colors whitespace-nowrap shrink-0"
           >
             Експорт
           </button>
@@ -2777,11 +2820,13 @@ export default function App() {
           }
           emptyMessage={
             inDawHost
-              ? hostInfo.transferArmed
-                ? 'Натисніть Play у DAW, щоб записати фрагмент доріжки, або зупиніть для завершення.'
+              ? hostInfo.transferRecording
+                ? `Йде захоплення аудіо (${formatTimecode(hostInfo.transferSec).slice(0, 5)})… Зупиніть Play у DAW або натисніть «Стоп», щоб почати аналіз.`
+                : hostInfo.transferArmed
+                ? 'Transfer активний — запустіть Play у DAW, щоб записати фрагмент доріжки.'
                 : hostInfo.isAraBound
-                ? 'Очікування аудіо з ARA2… Переконайтесь, що на доріжці є аудіокліп, або натисніть «Transfer» чи перетягніть файл сюди.'
-                : 'Натисніть «Transfer» і запустіть Play у DAW, щоб завантажити доріжку, або перетягніть WAV/MP3 сюди.'
+                ? 'Очікування аудіо з ARA2… Переконайтесь, що на доріжці є аудіокліп, або натисніть «Transfer» чи перетягніть WAV/MP3 сюди.'
+                : 'Плагін відкрито без ARA2 (як звичайний FX). Натисніть «Transfer» і Play у DAW для захоплення аудіо, або відкрийте WAV/MP3. Для автозчитування у REAPER додайте його через Take FX / ARA.'
               : undefined
           }
           playheadSec={playheadSec}
@@ -2792,6 +2837,7 @@ export default function App() {
           followPlayhead={followPlayhead}
           onToggleFollowPlayhead={() => setFollowPlayhead((v) => !v)}
           onSeek={(sec) => {
+            playStartAnchorRef.current = sec;
             playheadRef.current = sec;
             setPlayheadSec(sec);
             if (isPlaying) startPlaybackAt(sec);
