@@ -543,6 +543,34 @@ bool MelodyneAudioProcessor::hasEditedAudio (MelodyneARADocumentController* expl
     return nonAraEditedBuffer != nullptr && nonAraEditedBuffer->audio.getNumSamples() > 0;
 }
 
+int MelodyneAudioProcessor::getEditedNumSamples (MelodyneARADocumentController* explicitController) const noexcept
+{
+#if JucePlugin_Enable_ARA
+    auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
+    if (controller != nullptr)
+    {
+        if (auto buf = controller->getEditedAudio (getTrackEditKey()))
+            return buf->audio.getNumSamples();
+    }
+#else
+    juce::ignoreUnused (explicitController);
+#endif
+    const juce::SpinLock::ScopedLockType lock (nonAraLock);
+    return nonAraEditedBuffer != nullptr ? nonAraEditedBuffer->audio.getNumSamples() : 0;
+}
+
+const char* MelodyneAudioProcessor::getCommitTargetMode (MelodyneARADocumentController* explicitController) const noexcept
+{
+#if JucePlugin_Enable_ARA
+    auto* controller = explicitController != nullptr ? explicitController : getMelodyneARAController();
+    if (controller != nullptr)
+        return getPlaybackRenderer() != nullptr ? "ara" : "ara-deferred";
+#else
+    juce::ignoreUnused (explicitController);
+#endif
+    return "insert";
+}
+
 void MelodyneAudioProcessor::clearEditedAudio (MelodyneARADocumentController* explicitController)
 {
 #if JucePlugin_Enable_ARA
@@ -660,21 +688,34 @@ bool MelodyneAudioProcessor::applyRenderedWavBytes (const void* data,
         effectiveJson = nonAraProjectJson;
     }
 
+    bool deferredAraAttach = false;
 #if JucePlugin_Enable_ARA
     if (controller != nullptr)
+    {
         controller->setEditedAudio (trackKey, next, effectiveJson);
+        deferredAraAttach = (getPlaybackRenderer() == nullptr);
+    }
 #else
     juce::ignoreUnused (trackKey);
 #endif
 
     {
         const juce::SpinLock::ScopedLockType lock (nonAraLock);
+        if (deferredAraAttach)
+            pendingRestoredAraBuffer = next;
+        else
+            pendingRestoredAraBuffer.reset();
         nonAraEditedBuffer = std::move (next);
-        pendingRestoredAraBuffer.reset();
         nonAraProjectJson = effectiveJson;
         editedDiskDirty = true;
         lastCommitError.clear();
     }
+
+    if (deferredAraAttach)
+        updateTimerRunning();
+
+    if (auto* mm = juce::MessageManager::getInstanceWithoutCreating(); mm != nullptr && mm->isThisTheMessageThread())
+        updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
 
     return true;
 }
@@ -694,6 +735,7 @@ bool MelodyneAudioProcessor::applyRenderedWavBase64 (const juce::String& wavBase
 
 void MelodyneAudioProcessor::beginCommit (bool isPatch, double patchStartSec)
 {
+    const juce::ScopedLock sl (commitLock);
     pendingCommitWavBytes.reset();
     pendingCommitJson.clear();
     pendingCommitIsPatch = isPatch;
@@ -706,6 +748,7 @@ void MelodyneAudioProcessor::appendCommitChunk (const juce::String& wavBase64Par
                                                 const juce::String& jsonPart,
                                                 bool urlSafe)
 {
+    const juce::ScopedLock sl (commitLock);
     if (pendingCommitFailed)
         return;
 
@@ -724,6 +767,7 @@ void MelodyneAudioProcessor::appendCommitChunk (const juce::String& wavBase64Par
 
 void MelodyneAudioProcessor::appendCommitJsonBase64Url (const juce::String& jsonBase64UrlPart)
 {
+    const juce::ScopedLock sl (commitLock);
     if (pendingCommitFailed || jsonBase64UrlPart.isEmpty())
         return;
     juce::MemoryBlock decoded;
@@ -739,6 +783,7 @@ void MelodyneAudioProcessor::appendCommitJsonBase64Url (const juce::String& json
 
 bool MelodyneAudioProcessor::finishCommit (MelodyneARADocumentController* explicitController)
 {
+    const juce::ScopedLock sl (commitLock);
     bool ok = false;
     if (! pendingCommitFailed)
     {

@@ -278,7 +278,7 @@ void MelodyneARADocumentController::setEditedAudio (const void* trackKey,
     if (! updated)
         trackEdits.push_back ({ trackKey, std::move (nextBuffer), false });
 
-    if (projectJson.isNotEmpty() && trackEdits.size() == 1)
+    if (projectJson.isNotEmpty())
         savedProjectJson = projectJson;
 }
 

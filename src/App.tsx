@@ -42,6 +42,7 @@ import { MelodyneAudioEngine } from './audio/engine';
 import { getInstrumentProfileConfig, INSTRUMENT_PROFILE_LIST } from './audio/instrumentProfiles';
 import {
   encodeNotesToMidi,
+  encodeProjectToCompactJson,
   encodeProjectToJson,
   parseProjectJson,
   triggerBlobDownload,
@@ -234,19 +235,19 @@ export default function App() {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<BlobPart[]>([]);
   const [analysisProgress, setAnalysisProgress] = useState<{ label: string; value: number } | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ msg: string; ms: number } | null>(null);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
   const lcdRef = useRef<HTMLButtonElement | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const showToast = useCallback((msg: string, ms = 3600) => {
+    setToast({ msg, ms });
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3200);
+    const t = setTimeout(() => setToast(null), toast.ms);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -625,13 +626,16 @@ export default function App() {
       try {
         setAnalysisProgress({ label: 'Декодування аудіофайлу…', value: 0.04 });
         const buffer = await engineRef.current!.decodeFile(file);
+        if (inDawHost) {
+          void sendHostCommand('resetAlignment');
+        }
         await runAnalysis(buffer, 'auto', file.name.replace(/\.[^.]+$/, ''), 'uploaded', 'auto');
       } catch {
         setAnalysisProgress(null);
         showToast('Непідтримуваний формат аудіо. Спробуйте WAV, MP3, OGG або FLAC.');
       }
     },
-    [runAnalysis, stopPlayback, showToast]
+    [inDawHost, runAnalysis, stopPlayback, showToast]
   );
 
   // Switch instrument profile (re-analyzes with optimal algorithm & DSP parameters for that instrument)
@@ -968,20 +972,38 @@ export default function App() {
 
   const syncToDaw = useCallback(
     async (opts?: { silent?: boolean; forceFull?: boolean }) => {
-      if (!inDawHost || project.notes.length === 0) return;
+      const silent = Boolean(opts?.silent);
+      if (!inDawHost) {
+        if (!silent) showToast('Застосування в DAW доступне лише всередині плагіна VST3/ARA.', 5000);
+        return;
+      }
+      if (project.notes.length === 0) {
+        if (!silent) showToast('Немає нот для передачі — спочатку завантажте або розпізнайте аудіо.', 5000);
+        return;
+      }
       if (syncingDawRef.current) {
-        if (opts?.silent) pendingAutoSyncRef.current = true;
+        if (silent) {
+          pendingAutoSyncRef.current = true;
+        } else {
+          showToast('Триває передача в DAW — зачекайте…', 3600);
+        }
         return;
       }
       const engine = engineRef.current;
-      if (!engine) return;
-      const silent = Boolean(opts?.silent);
+      if (!engine) {
+        if (!silent) showToast('Аудіо-рушій ще не готовий.', 5000);
+        return;
+      }
       syncingDawRef.current = true;
       setSyncingDaw(true);
       if (!silent) {
         setAnalysisProgress({ label: 'Рендеринг аудіо для DAW…', value: 0.04 });
       }
       try {
+        if (!silent && bypass) {
+          setBypass(false);
+          await sendHostCommand('setBypass/0');
+        }
         const orig = engine.getOriginalBuffer();
         const isPoly = project.algorithm.startsWith('polyphonic');
         let maxEnd = orig ? orig.duration : project.durationSec;
@@ -1005,8 +1027,8 @@ export default function App() {
           dirty.maxSec - dirty.minSec < Math.max(0.5, orig!.duration) * 0.45 &&
           maxEnd <= lastSyncedDurRef.current + 0.001;
 
-        const projectJson = await encodeProjectToJson(project).text();
-        let res: { ok: boolean; error?: string };
+        const projectJson = encodeProjectToCompactJson(project);
+        let res: Awaited<ReturnType<typeof sendJuceRenderedAudioChunked>>;
 
         if (canPatch && dirty) {
           const patched = await engine.renderRangeToWav(project, 16, false, dirty.minSec, dirty.maxSec);
@@ -1019,9 +1041,9 @@ export default function App() {
             silent
               ? undefined
               : (p) => setAnalysisProgress({ label: 'Оновлення фрагмента в DAW…', value: 0.14 + p * 0.86 }),
-            { mode: 'patch', patchStartSec: patched.startSec }
+            { mode: 'patch', patchStartSec: patched.startSec, forceProbe: !silent }
           );
-          if (!res.ok && res.error === 'no_base') {
+          if (!res.ok && res.error?.includes('no_base')) {
             hasBaseSyncedRef.current = false;
             const wavBlob = await engine.renderToWav(project, 16, project.sampleRate || 48000, false);
             res = await sendJuceRenderedAudioChunked(
@@ -1030,33 +1052,58 @@ export default function App() {
               silent
                 ? undefined
                 : (p) => setAnalysisProgress({ label: 'Передача аудіо в DAW…', value: 0.12 + p * 0.88 }),
-              { mode: 'full' }
+              { mode: 'full', forceProbe: !silent }
             );
           }
         } else {
           const wavBlob = await engine.renderToWav(project, 16, project.sampleRate || 48000, false);
           if (!silent) {
-            setAnalysisProgress({ label: 'Передача аудіо в DAW…', value: 0.1 });
+            const mb = (wavBlob.size / (1024 * 1024)).toFixed(1);
+            setAnalysisProgress({ label: `Передача аудіо в DAW (${mb} МБ)…`, value: 0.1 });
           }
           res = await sendJuceRenderedAudioChunked(
             wavBlob,
             projectJson,
             silent
               ? undefined
-              : (p) => setAnalysisProgress({ label: 'Передача аудіо в DAW…', value: 0.1 + p * 0.9 }),
-            { mode: 'full' }
+              : (p) => {
+                  const mb = (wavBlob.size / (1024 * 1024)).toFixed(1);
+                  setAnalysisProgress({ label: `Передача аудіо в DAW (${mb} МБ)…`, value: 0.1 + p * 0.9 });
+                },
+            { mode: 'full', forceProbe: !silent }
           );
         }
 
         if (res.ok) {
           snapshotSyncedProject(project, maxEnd);
           setHostInfo((prev) => (prev.hasEditedAudio ? prev : { ...prev, hasEditedAudio: true }));
-          if (!silent) showToast('Правки застосовано в DAW');
+          if (!silent) {
+            const mb = res.bytes ? `${(res.bytes / (1024 * 1024)).toFixed(1)} МБ` : '';
+            const modeLabel =
+              res.mode === 'ara'
+                ? 'ARA'
+                : res.mode === 'ara-deferred'
+                  ? 'ARA (очікує відтворення)'
+                  : res.mode === 'insert'
+                    ? 'Insert'
+                    : '';
+            const meta = [mb, modeLabel].filter(Boolean).join(' · ');
+            showToast(meta ? `Правки застосовано в DAW (${meta})` : 'Правки застосовано в DAW', 4200);
+          }
         } else if (!silent) {
-          showToast(`Помилка передачі в DAW (${res.error || 'timeout'})`);
+          const code = res.error || 'timeout';
+          showToast(
+            code === 'host_unreachable'
+              ? 'Немає зв’язку з VST3/ARA-плагіном — оновіть або перевстановіть плагін.'
+              : `Помилка передачі в DAW (${code})`,
+            9000
+          );
         }
-      } catch {
-        if (!silent) showToast('Не вдалося передати аудіо в DAW.');
+      } catch (err) {
+        if (!silent) {
+          const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+          showToast(`Не вдалося передати аудіо в DAW${detail}.`, 9000);
+        }
       } finally {
         if (!silent) setAnalysisProgress(null);
         syncingDawRef.current = false;
@@ -1067,7 +1114,7 @@ export default function App() {
         }
       }
     },
-    [inDawHost, project, computeDirtyRange, snapshotSyncedProject, showToast]
+    [inDawHost, project, bypass, computeDirtyRange, snapshotSyncedProject, showToast]
   );
 
   // Debounced background auto-sync to DAW after edits (and one-shot restore sync if disk edit cache is missing)
@@ -1916,10 +1963,18 @@ export default function App() {
               </button>
               <button
                 type="button"
-                disabled={syncingDaw || project.notes.length === 0}
+                aria-disabled={syncingDaw || project.notes.length === 0}
                 onClick={() => void syncToDaw({ forceFull: false, silent: false })}
-                className="h-7 px-3 text-xs font-medium bg-[#32363D] hover:bg-[#3F454F] disabled:opacity-50 border border-[#4E5562] text-white rounded transition-colors whitespace-nowrap shrink-0"
-                title="Передати відредаговане аудіо в DAW"
+                className={`h-7 px-3 text-xs font-medium bg-[#32363D] hover:bg-[#3F454F] border border-[#4E5562] text-white rounded transition-colors whitespace-nowrap shrink-0 ${
+                  syncingDaw || project.notes.length === 0 ? 'opacity-55' : ''
+                }`}
+                title={
+                  project.notes.length === 0
+                    ? 'Спочатку завантажте або розпізнайте ноти'
+                    : syncingDaw
+                      ? 'Йде передача аудіо в DAW…'
+                      : 'Передати відредаговане аудіо в DAW'
+                }
               >
                 {syncingDaw ? 'Передача…' : 'Застосувати в DAW'}
               </button>
@@ -2275,8 +2330,8 @@ export default function App() {
 
       {/* Subtle transient feedback toast */}
       {toast && (
-        <div className="fixed bottom-11 right-4 z-50 bg-[#1B1E23] border border-[#454B55] text-[#F1F3F6] px-3 py-2 rounded shadow-xl text-xs">
-          {toast}
+        <div className="fixed bottom-11 right-4 z-50 max-w-md bg-[#1B1E23] border border-[#454B55] text-[#F1F3F6] px-3 py-2 rounded shadow-xl text-xs">
+          {toast.msg}
         </div>
       )}
     </div>

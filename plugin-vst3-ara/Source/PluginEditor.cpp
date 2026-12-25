@@ -95,12 +95,15 @@ MelodyneAudioProcessorEditor::MelodyneAudioProcessorEditor (MelodyneAudioProcess
                            }
                        })
                        .withEventListener ("commitEnd", [this] (const juce::var&) {
-                           const bool ok = audioProcessor.finishCommit (resolveARAController());
+                           auto* controller = resolveARAController();
+                           const bool ok = audioProcessor.finishCommit (controller);
                            if (webView != nullptr)
                            {
                                juce::DynamicObject::Ptr res = new juce::DynamicObject();
                                res->setProperty ("ok", ok);
                                res->setProperty ("err", audioProcessor.getCommitError());
+                               res->setProperty ("mode", audioProcessor.getCommitTargetMode (controller));
+                               res->setProperty ("samples", audioProcessor.getEditedNumSamples (controller));
                                webView->emitEventIfBrowserIsVisible ("commitAck", juce::var (res.get()));
                            }
                        })
@@ -241,6 +244,13 @@ std::optional<juce::WebBrowserComponent::Resource> MelodyneAudioProcessorEditor:
         obj->setProperty ("commitOk", audioProcessor.getCommitOk());
         obj->setProperty ("commitError", audioProcessor.getCommitError());
         obj->setProperty ("bypassed", audioProcessor.isBypassed());
+        bool hasRenderer = false;
+#if JucePlugin_Enable_ARA
+        hasRenderer = (audioProcessor.getPlaybackRenderer() != nullptr);
+#endif
+        obj->setProperty ("hasPlaybackRenderer", hasRenderer);
+        obj->setProperty ("editedSamples", audioProcessor.getEditedNumSamples (controller));
+        obj->setProperty ("editedOffsetSec", audioProcessor.getActiveTimelineOffsetSec());
 
         return makeJsonResource (juce::var (obj.get()));
     }
@@ -300,36 +310,70 @@ std::optional<juce::WebBrowserComponent::Resource> MelodyneAudioProcessorEditor:
     {
         const auto rest = rel.substring (juce::String ("__melodyne/up/").length());
         const auto parts = juce::StringArray::fromTokens (rest, "/", "");
-        const auto op = parts[0];
+        const auto op = parts.size() > 0 ? parts[0] : juce::String();
 
         juce::DynamicObject::Ptr res = new juce::DynamicObject();
         if (op == "begin")
         {
-            const bool isPatch = (parts[1] == "patch");
-            const double offsetMs = parts[2].getDoubleValue();
-            audioProcessor.beginCommit (isPatch, offsetMs / 1000.0);
-            res->setProperty ("ok", true);
+            if (parts.size() < 3)
+            {
+                res->setProperty ("ok", false);
+                res->setProperty ("err", "bad_args");
+            }
+            else
+            {
+                const bool isPatch = (parts[1] == "patch");
+                const double offsetMs = parts[2].getDoubleValue();
+                audioProcessor.beginCommit (isPatch, offsetMs / 1000.0);
+                res->setProperty ("ok", true);
+            }
         }
         else if (op == "wav")
         {
-            audioProcessor.appendCommitChunk (parts[1], {}, true);
-            res->setProperty ("ok", audioProcessor.getCommitError().isEmpty());
+            if (parts.size() < 2)
+            {
+                res->setProperty ("ok", false);
+                res->setProperty ("err", "bad_args");
+            }
+            else
+            {
+                audioProcessor.appendCommitChunk (parts[1], {}, true);
+                const auto err = audioProcessor.getCommitError();
+                res->setProperty ("ok", err.isEmpty());
+                if (err.isNotEmpty())
+                    res->setProperty ("err", err);
+            }
         }
         else if (op == "json")
         {
-            audioProcessor.appendCommitJsonBase64Url (parts[1]);
-            res->setProperty ("ok", audioProcessor.getCommitError().isEmpty());
+            if (parts.size() < 2)
+            {
+                res->setProperty ("ok", false);
+                res->setProperty ("err", "bad_args");
+            }
+            else
+            {
+                audioProcessor.appendCommitJsonBase64Url (parts[1]);
+                const auto err = audioProcessor.getCommitError();
+                res->setProperty ("ok", err.isEmpty());
+                if (err.isNotEmpty())
+                    res->setProperty ("err", err);
+            }
         }
         else if (op == "end")
         {
-            const bool ok = audioProcessor.finishCommit (resolveARAController());
+            auto* controller = resolveARAController();
+            const bool ok = audioProcessor.finishCommit (controller);
             res->setProperty ("ok", ok);
             res->setProperty ("err", audioProcessor.getCommitError());
             res->setProperty ("seq", juce::String (audioProcessor.getCommitSeq()));
+            res->setProperty ("mode", audioProcessor.getCommitTargetMode (controller));
+            res->setProperty ("samples", audioProcessor.getEditedNumSamples (controller));
         }
         else
         {
             res->setProperty ("ok", false);
+            res->setProperty ("err", "unknown_op");
         }
         return makeJsonResource (juce::var (res.get()));
     }
@@ -348,6 +392,8 @@ std::optional<juce::WebBrowserComponent::Resource> MelodyneAudioProcessorEditor:
             audioProcessor.setBypass (true, resolveARAController());
         else if (cmd.startsWith ("setBypass/0"))
             audioProcessor.setBypass (false, resolveARAController());
+        else if (cmd.startsWith ("resetAlignment"))
+            audioProcessor.setActiveTimelineAlignment (0.0, true);
         else if (cmd.startsWith ("refreshAra"))
         {
             ++manualRefreshNonce;

@@ -77,6 +77,8 @@ public:
     bool getCommitOk() const noexcept { return commitOk.load (std::memory_order_acquire); }
     juce::String getCommitError() const;
     bool hasEditedAudio (MelodyneARADocumentController* explicitController = nullptr) const noexcept;
+    int getEditedNumSamples (MelodyneARADocumentController* explicitController = nullptr) const noexcept;
+    const char* getCommitTargetMode (MelodyneARADocumentController* explicitController = nullptr) const noexcept;
     void clearEditedAudio (MelodyneARADocumentController* explicitController = nullptr);
 
     void setActiveTimelineAlignment (double offsetSec, bool aligned) noexcept;
@@ -152,7 +154,8 @@ private:
     double capturedDurationSec = 0.0;
     double capturedStartSec = 0.0;
 
-    // Message-thread chunked commit assembly
+    // Chunked commit assembly (guarded because resource provider and WebView events may run on different threads)
+    mutable juce::CriticalSection commitLock;
     juce::MemoryBlock pendingCommitWavBytes;
     std::string pendingCommitJson;
     bool pendingCommitIsPatch = false;

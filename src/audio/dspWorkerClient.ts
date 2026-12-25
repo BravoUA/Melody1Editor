@@ -67,6 +67,9 @@ class DspWorkerClient {
       w.onerror = () => {
         this.disableWorker('Worker runtime error');
       };
+      w.onmessageerror = () => {
+        this.disableWorker('Worker serialization error');
+      };
       this.worker = w;
       this.syncedSourceId = 0;
       return w;
@@ -182,9 +185,21 @@ class DspWorkerClient {
         const id = this.nextId++;
         const sourceId = this.sourceId;
         return await new Promise<{ wavBuffer: ArrayBuffer; startSec: number }>((resolve, reject) => {
+          const timer = globalThis.setTimeout(() => {
+            if (this.jobs.delete(id)) {
+              this.disableWorker('Worker render timeout');
+              reject(new Error('Worker render timeout'));
+            }
+          }, 6000);
           this.jobs.set(id, {
-            resolve: resolve as (v: unknown) => void,
-            reject,
+            resolve: (v: unknown) => {
+              globalThis.clearTimeout(timer);
+              resolve(v as { wavBuffer: ArrayBuffer; startSec: number });
+            },
+            reject: (err: Error) => {
+              globalThis.clearTimeout(timer);
+              reject(err);
+            },
           });
           const msg: DspWorkerRequest = {
             type: 'renderRange',

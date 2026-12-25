@@ -181,6 +181,16 @@ export function encodeProjectToJson(project: ProjectState): Blob {
   return new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
 }
 
+export function encodeProjectToCompactJson(project: ProjectState): string {
+  const payload = {
+    format: 'melodyne-web-project',
+    version: 1,
+    savedAt: new Date().toISOString(),
+    project,
+  };
+  return JSON.stringify(payload);
+}
+
 export function parseProjectJson(text: string): ProjectState {
   const parsed = JSON.parse(text) as { format?: string; project?: ProjectState };
   if (parsed?.format !== 'melodyne-web-project' || !parsed.project || !Array.isArray(parsed.project.notes)) {
