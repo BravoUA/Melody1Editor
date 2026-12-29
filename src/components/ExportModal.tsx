@@ -198,7 +198,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <div className="flex flex-col gap-2 text-xs text-[#B4BAC4] leading-relaxed">
               <p>
                 Завантажує повний C++-проєкт <span className="text-white font-medium">JUCE 8 + ARA2 + WebView2</span> для збірки нативного плагіна{' '}
-                <span className="font-mono text-white">Melodyne 5 Editor.vst3</span> і{' '}
+                <span className="font-mono text-white">New_Melodyne.vst3</span> (виробник{' '}
+                <span className="text-[#F28A46] font-medium">BravoUA</span>) і{' '}
                 <span className="font-mono text-white">Standalone (.exe)</span> під Windows (REAPER), включно з{' '}
                 <span className="font-mono text-white">build-windows.bat</span>, GitHub Actions workflow та інструкцією.
               </p>

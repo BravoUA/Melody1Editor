@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 
 echo ============================================================
-echo   Melodyne 5 Editor - Windows VST3 / ARA2 / Standalone Build
+echo   BravoUA - New_Melodyne (Windows VST3 / ARA2 / Standalone)
 echo ============================================================
 echo.
 
@@ -77,8 +77,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "VST3_OUT=%~dp0build\Melodyne5Editor_artefacts\Release\VST3\Melodyne 5 Editor.vst3"
-set "EXE_OUT=%~dp0build\Melodyne5Editor_artefacts\Release\Standalone\Melodyne 5 Editor.exe"
+set "VST3_OUT=%~dp0build\Melodyne5Editor_artefacts\Release\VST3\New_Melodyne.vst3"
+set "EXE_OUT=%~dp0build\Melodyne5Editor_artefacts\Release\Standalone\New_Melodyne.exe"
 
 echo.
 echo Build succeeded!
@@ -89,12 +89,12 @@ echo.
 if exist "%VST3_OUT%" (
     echo Copying VST3 to C:\Program Files\Common Files\VST3\ ...
     if not exist "C:\Program Files\Common Files\VST3" mkdir "C:\Program Files\Common Files\VST3" 2>nul
-    xcopy /E /I /Y /Q "%VST3_OUT%" "C:\Program Files\Common Files\VST3\Melodyne 5 Editor.vst3\" >nul 2>&1
+    xcopy /E /I /Y /Q "%VST3_OUT%" "C:\Program Files\Common Files\VST3\New_Melodyne.vst3\" >nul 2>&1
     if errorlevel 1 (
         echo [NOTE] Run this script as Administrator to copy automatically, or copy manually:
         echo        "%VST3_OUT%"  -^>  "C:\Program Files\Common Files\VST3\"
     ) else (
-        echo Installed into C:\Program Files\Common Files\VST3\Melodyne 5 Editor.vst3
+        echo Installed into C:\Program Files\Common Files\VST3\New_Melodyne.vst3
     )
 )
 

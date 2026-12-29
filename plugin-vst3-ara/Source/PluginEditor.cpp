@@ -66,7 +66,8 @@ MelodyneAudioProcessorEditor::MelodyneAudioProcessorEditor (MelodyneAudioProcess
                            juce::WebBrowserComponent::Options::WinWebView2{}
                                .withUserDataFolder (
                                    juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
-                                       .getChildFile ("Melodyne5Editor")
+                                       .getChildFile ("BravoUA")
+                                       .getChildFile ("New_Melodyne")
                                        .getChildFile ("WebView2"))
                                .withStatusBarDisabled())
 #endif

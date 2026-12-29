@@ -107,27 +107,38 @@ juce_add_binary_data(MelodyneWebUIData
 )
 set_target_properties(MelodyneWebUIData PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
+set(PLUGIN_ICON_ARGS)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon_big.png")
+    list(APPEND PLUGIN_ICON_ARGS ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon_big.png")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon_small.png")
+    list(APPEND PLUGIN_ICON_ARGS ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon_small.png")
+endif()
+
 # 5. Define plugin formats (VST3/ARA2 on Windows/macOS, AUv3 + Standalone on iOS)
+# Reuse COMPANY_NAME "BravoUA" and PLUGIN_MANUFACTURER_CODE BrUA in all future plugins
+# so every DAW groups them together under Developers -> BravoUA.
 juce_add_plugin(Melodyne5Editor
-    COMPANY_NAME                "Melodyne Studio"
-    BUNDLE_ID                   "com.melodynedsplab.melodyne5editor"
+    COMPANY_NAME                "BravoUA"
+    BUNDLE_ID                   "com.bravoua.newmelodyne"
     IS_SYNTH                    FALSE
     NEEDS_MIDI_INPUT            FALSE
     NEEDS_MIDI_OUTPUT           FALSE
     IS_MIDI_EFFECT              FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD     FALSE
-    PLUGIN_MANUFACTURER_CODE    MldS
-    PLUGIN_CODE                 Mld5
+    PLUGIN_MANUFACTURER_CODE    BrUA
+    PLUGIN_CODE                 NMel
     IS_ARA_EFFECT               ${ENABLE_ARA}
     MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT  "Melodyne 5 Editor needs microphone access to record audio."
+    MICROPHONE_PERMISSION_TEXT  "New_Melodyne (BravoUA) needs microphone access to record audio."
     BACKGROUND_AUDIO_ENABLED    TRUE
     REQUIRES_FULL_SCREEN        FALSE
     FILE_SHARING_ENABLED        TRUE
     FORMATS                     ${PLUGIN_FORMATS}
-    PRODUCT_NAME                "Melodyne 5 Editor"
+    PRODUCT_NAME                "New_Melodyne"
     VST3_CATEGORIES             "Fx" "Pitch Shift" "Restoration"
+    ${PLUGIN_ICON_ARGS}
 )
 
 juce_generate_juce_header(Melodyne5Editor)

@@ -41,7 +41,7 @@ jobs:
       - name: Upload Windows VST3 & Standalone artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Melodyne5Editor-Windows-VST3-ARA
+          name: BravoUA-New_Melodyne-Windows-VST3-ARA
           path: |
             plugin-vst3-ara/build/Melodyne5Editor_artefacts/Release/VST3/
             plugin-vst3-ara/build/Melodyne5Editor_artefacts/Release/Standalone/

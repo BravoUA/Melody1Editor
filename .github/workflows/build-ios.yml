@@ -46,24 +46,24 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ios-out/Payload
-          APP_PATH="$(find plugin-vst3-ara/build-ios -maxdepth 6 -type d -name "Melodyne 5 Editor.app" | head -n 1)"
+          APP_PATH="$(find plugin-vst3-ara/build-ios -maxdepth 6 -type d -name "New_Melodyne.app" | head -n 1)"
           if [ -z "${APP_PATH}" ]; then
             echo "Could not find built .app bundle"
             find plugin-vst3-ara/build-ios -maxdepth 6 \( -name "*.app" -o -name "*.appex" \)
             exit 1
           fi
           cp -R "${APP_PATH}" ios-out/Payload/
-          if [ ! -d "ios-out/Payload/Melodyne 5 Editor.app/PlugIns/Melodyne 5 Editor.appex" ]; then
-            APPEX_PATH="$(find plugin-vst3-ara/build-ios -maxdepth 6 -type d -name "Melodyne 5 Editor.appex" ! -path "*.app/*" | head -n 1 || true)"
+          if [ ! -d "ios-out/Payload/New_Melodyne.app/PlugIns/New_Melodyne.appex" ]; then
+            APPEX_PATH="$(find plugin-vst3-ara/build-ios -maxdepth 6 -type d -name "New_Melodyne.appex" ! -path "*.app/*" | head -n 1 || true)"
             if [ -n "${APPEX_PATH}" ]; then
-              mkdir -p "ios-out/Payload/Melodyne 5 Editor.app/PlugIns"
-              cp -R "${APPEX_PATH}" "ios-out/Payload/Melodyne 5 Editor.app/PlugIns/"
+              mkdir -p "ios-out/Payload/New_Melodyne.app/PlugIns"
+              cp -R "${APPEX_PATH}" "ios-out/Payload/New_Melodyne.app/PlugIns/"
             fi
           fi
-          (cd ios-out && zip -qry Melodyne5Editor-iOS-unsigned.ipa Payload)
+          (cd ios-out && zip -qry BravoUA-New_Melodyne-iOS-unsigned.ipa Payload)
 
       - name: Upload unsigned iOS IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Melodyne5Editor-iOS-AUv3-Standalone-unsigned
-          path: ios-out/Melodyne5Editor-iOS-unsigned.ipa
+          name: BravoUA-New_Melodyne-iOS-AUv3-Standalone-unsigned
+          path: ios-out/BravoUA-New_Melodyne-iOS-unsigned.ipa

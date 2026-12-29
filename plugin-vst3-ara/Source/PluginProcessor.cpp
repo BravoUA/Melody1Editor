@@ -12,7 +12,8 @@ bool isSafeCacheId (const juce::String& id)
 juce::File getCacheDirectory()
 {
     auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
-                   .getChildFile ("Melodyne5Editor")
+                   .getChildFile ("BravoUA")
+                   .getChildFile ("New_Melodyne")
                    .getChildFile ("Cache");
     if (! dir.exists())
         dir.createDirectory();

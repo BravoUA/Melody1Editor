@@ -1,4 +1,4 @@
-# Melodyne 5 Editor — Windows VST3 / ARA2 та Standalone
+# New_Melodyne (BravoUA) — Windows VST3 / ARA2 та Standalone
 
 Ця папка містить готовий C++-проєкт **JUCE 8 + Celemony ARA2 SDK + WebView2**, який загортає веб-редактор у нативний плагін **VST3 (з підтримкою ARA2)** та окремий **Standalone (.exe)** для Windows (і **AU** на macOS).
 
@@ -19,13 +19,13 @@
 1. Завантажте весь проєкт із AI Studio (або переконайтеся, що папка `plugin-vst3-ara` лежить у корені проєкту поруч із `package.json`).
 2. Запустіть **`plugin-vst3-ara\build-windows.bat`** (від імені адміністратора, щоб автоматично скопіювати `.vst3`).
 3. Готові файли з’являться у:
-   - `plugin-vst3-ara\build\Melodyne5Editor_artefacts\Release\VST3\Melodyne 5 Editor.vst3`
-   - `plugin-vst3-ara\build\Melodyne5Editor_artefacts\Release\Standalone\Melodyne 5 Editor.exe`
+   - `plugin-vst3-ara\build\Melodyne5Editor_artefacts\Release\VST3\New_Melodyne.vst3`
+   - `plugin-vst3-ara\build\Melodyne5Editor_artefacts\Release\Standalone\New_Melodyne.exe`
 4. У **REAPER**: **Options → Preferences → Plug-ins → VST → Re-scan → Re-scan VST paths for new/modified plug-ins**.
-5. Додайте **VST3: Melodyne 5 Editor** на доріжку або як Take FX на аудіо-айтем.
+5. У браузері плагінів він з’явиться в спільній папці **Developers → BravoUA** як **VST3: New_Melodyne** (для всіх майбутніх плагінів використовуйте ті самі `COMPANY_NAME "BravoUA"` і `PLUGIN_MANUFACTURER_CODE BrUA`, щоб вони групувались разом).
 
 ## Збірка в хмарі без Visual Studio (GitHub Actions)
-Якщо ви синхронізуєте проєкт із GitHub, у репозиторії вже додано воркфлоу `.github/workflows/build-vst3-windows.yml`. Відкрийте вкладку **Actions → Build Windows VST3/ARA → Run workflow** і завантажте готовий архів з `Melodyne 5 Editor.vst3`.
+Якщо ви синхронізуєте проєкт із GitHub, у репозиторії вже додано воркфлоу `.github/workflows/build-vst3-windows.yml`. Відкрийте вкладку **Actions → Build Windows VST3/ARA → Run workflow** і завантажте готовий архів з `New_Melodyne.vst3`.
 
 ## Примітка щодо форматів
 - **VST3 + ARA2 + Standalone (Windows x64)** — підтримується повністю.

@@ -60,6 +60,7 @@ import {
   sendJuceRenderedAudioChunked,
 } from './audio/juceBridge';
 import { buildVst3AraSourceZip } from './audio/vst3Package';
+import bravoUaLogo from './assets/images/bravoua_new_melodyne_logo_1798551757265.jpg';
 import {
   adaptNotesToChord,
   beatToSec,
@@ -1977,11 +1978,27 @@ export default function App() {
 
       {/* TOP BAR: 3 balanced zones (Menus — Transport — Macros & Export) */}
       <header className="h-11 shrink-0 bg-[#1D2024] border-b border-[#111316] px-2.5 flex items-center justify-between gap-2 z-30">
-        {/* Left Zone: Brand wordmark + Menus */}
+        {/* Left Zone: Brand logo + wordmark + Menus */}
         <div className="flex items-center gap-2 min-w-0 shrink" data-menu-root>
-          <span className="hidden xl:inline text-sm font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-            Melodyne
-          </span>
+          <div
+            className="flex items-center gap-2 shrink-0 pr-0.5"
+            title="New_Melodyne — BravoUA"
+          >
+            <img
+              src={bravoUaLogo}
+              alt="BravoUA — New_Melodyne"
+              referrerPolicy="no-referrer"
+              className="w-7 h-7 rounded-md object-cover border border-[#3B4048] shadow-sm shrink-0"
+            />
+            <div className="hidden xl:flex flex-col leading-none shrink-0">
+              <span className="text-[12px] font-bold tracking-tight text-white whitespace-nowrap">
+                New_Melodyne
+              </span>
+              <span className="text-[9px] font-medium tracking-wide text-[#F28A46] uppercase whitespace-nowrap">
+                BravoUA
+              </span>
+            </div>
+          </div>
 
           <nav className="flex items-center gap-0.5 text-[11px] xl:text-xs">
             {/* Файл */}
@@ -2892,7 +2909,7 @@ export default function App() {
           }}
           onExportVst3Source={() => {
             const blob = buildVst3AraSourceZip();
-            triggerBlobDownload(blob, 'Melodyne5Editor-VST3-ARA-Source.zip');
+            triggerBlobDownload(blob, 'BravoUA-New_Melodyne-VST3-ARA-Source.zip');
             showToast('Збережено C++-проєкт VST3/ARA2 (.zip)');
           }}
         />

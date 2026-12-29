@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import bravoUaLogo from '../assets/images/bravoua_new_melodyne_logo_1798551757265.jpg';
 import { ArrowRightToLine, Maximize2, Minus, Plus, Volume2, VolumeX } from 'lucide-react';
 import type {
   ChordEvent,
@@ -2073,6 +2074,18 @@ export const NoteEditorStage: React.FC<NoteEditorStageProps> = ({
           {activeNoteCount === 0 && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
               <div className="pointer-events-auto bg-[#23262B]/95 border border-[#3B4048] rounded-md px-6 py-5 text-center text-sm text-[#D6DAE2] max-w-md shadow-xl flex flex-col items-center gap-3">
+                <div className="flex flex-col items-center gap-1.5">
+                  <img
+                    src={bravoUaLogo}
+                    alt="BravoUA — New_Melodyne"
+                    referrerPolicy="no-referrer"
+                    className="w-16 h-16 rounded-xl object-cover border border-[#454B55] shadow-lg"
+                  />
+                  <div className="text-sm font-bold tracking-tight text-white">New_Melodyne</div>
+                  <div className="text-[10px] font-medium uppercase tracking-widest text-[#F28A46]">
+                    BravoUA
+                  </div>
+                </div>
                 <p className="leading-relaxed">
                   {emptyMessage || 'Перетягніть аудіофайл (WAV, MP3, OGG, FLAC) сюди або відкрийте з комп’ютера для аналізу.'}
                 </p>
